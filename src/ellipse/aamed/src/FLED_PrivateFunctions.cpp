@@ -38,15 +38,16 @@ void FLED::clockwiseContour(vector<Point> &antiContour)
 	data[idxdHead].lastAddress = data[idxdHead].nextAddress;
 	data[idxdHead].nextAddress = NULL;
 	//后面参与计算均与起点终点有关，基本不会再涉及到内部矩阵元素，因此交换首尾重要信息
+	// edgeID 与前缀和的首尾交换都保留 —— 与上游语义逐位一致, 只是前缀和的
+	// 存储位置从节点内数组换成了 _prefix_arena(见 docs/ellipse_compare_report.md 第 9 节)。
 	int ID_temp = data[idxdTail].edgeID;
-	double fit_sig_temp;
 	data[idxdTail].edgeID = data[idxdHead].edgeID;
 	data[idxdHead].edgeID = ID_temp;
 	for (uint mm = 0; mm < MAT_NUMBER; mm++)
 	{
-		fit_sig_temp = data[idxdTail].nodesMat[mm];
-		data[idxdTail].nodesMat[mm] = data[idxdHead].nodesMat[mm];
-		data[idxdHead].nodesMat[mm] = fit_sig_temp;
+		double fit_sig_temp = _prefix_arena[data[idxdTail].arenaIdx + mm];
+		_prefix_arena[data[idxdTail].arenaIdx + mm] = _prefix_arena[data[idxdHead].arenaIdx + mm];
+		_prefix_arena[data[idxdHead].arenaIdx + mm] = fit_sig_temp;
 	}
 	for (uint mm = 0; mm < antiContour.size() / 2; mm++)
 	{
@@ -56,6 +57,9 @@ void FLED::clockwiseContour(vector<Point> &antiContour)
 	}
 }
 
+// 计算每条 FSA 弧的拟合矩阵 = 弧段两端点的前缀和之差(与上游公式逐位一致)。
+// 前缀和存于 _prefix_arena, 由 findContour 追踪结束后沿点列按原 nextIs/lastIs
+// 的累加次序补算(逐位一致), clockwiseContour 的端点交换也作用于同一 arena。
 void FLED::GetArcMat(vector< cv::Vec<double, MAT_NUMBER> > &arcfitmat, vector< vector<Point> > &fsa_arc)
 {
 	const int arcs_num = fsa_arc.size();
@@ -73,8 +77,10 @@ void FLED::GetArcMat(vector< cv::Vec<double, MAT_NUMBER> > &arcfitmat, vector< v
 		st = &fsa_arc[i][0]; ed = &fsa_arc[i].back();
 		idx_st = dIDX(st->x, st->y); idx_ed = dIDX(ed->x, ed->y);
 		st_node = data + idx_st; ed_node = data + idx_ed;
+		const double *st_pre = &_prefix_arena[st_node->arenaIdx];
+		const double *ed_pre = &_prefix_arena[ed_node->arenaIdx];
 		for (int j = 0; j < MAT_NUMBER; j++)
-			arc_temp->val[j] = ed_node->nodesMat[j] - st_node->nodesMat[j];
+			arc_temp->val[j] = ed_pre[j] - st_pre[j];
 	}
 }
 

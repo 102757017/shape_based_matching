@@ -68,6 +68,10 @@ void FLED::findContour(const int Wise[8][2], const int antiWise[8][2], uchar *Ed
 	oneContour.clear(); oneContourOpp.clear();
 	oneContour.push_back(Point(x, y));
 	int idxdMove = dIDX(x, y), idxiMove = iIDX(x, y), idxdFind, idxiFind;
+	// 瘦身后 Location 不再由构造函数预填, 改为追踪时对每个入链节点就地写入
+	// (每个轮廓像素恰好被访问一次: 作为种子 / 顺向接受 / 逆向接受)
+	data[idxdMove].Location = Point(x, y);
+	data[idxdMove].arenaIdx = -1;  // 存活轮廓稍后由前缀补算写入真实下标
 	data[idxdMove].setFirst();
 	while (1)
 	{
@@ -84,6 +88,8 @@ void FLED::findContour(const int Wise[8][2], const int antiWise[8][2], uchar *Ed
 				isEnd = false;
 				idxdMove = dIDX(move_x, move_y);
 				idxdFind = dIDX(find_x, find_y);
+				data[idxdFind].Location = Point(find_x, find_y);
+				data[idxdFind].arenaIdx = -1;
 				(data + idxdMove)->nextIs(data + idxdFind);
 				move_x = find_x; move_y = find_y;
 				oneContour.push_back(Point(move_x, move_y));
@@ -113,6 +119,8 @@ void FLED::findContour(const int Wise[8][2], const int antiWise[8][2], uchar *Ed
 				isEnd = false;
 				idxdMove = dIDX(move_x, move_y);
 				idxdFind = dIDX(find_x, find_y);
+				data[idxdFind].Location = Point(find_x, find_y);
+				data[idxdFind].arenaIdx = -1;
 				(data + idxdMove)->lastIs(data + idxdFind);
 				move_x = find_x; move_y = find_y;
 				oneContourOpp.push_back(Point(move_x, move_y));
@@ -128,6 +136,56 @@ void FLED::findContour(const int Wise[8][2], const int antiWise[8][2], uchar *Ed
 	}
 	if (oneContour.size() + oneContourOpp.size() > _T_edge_num)
 	{
+		// 前缀和补算: 沿点列"按原 nextIs/lastIs 的累加次序"写入帧级 arena,
+		// 与上游追踪时散写节点数组逐位一致(同一运算序列)。必须在
+		// oneContourOpp 原地反转之前做 —— 反转会打乱原追踪次序。
+		//   顺向段: prefix[k] = prefix[k-1] + nodeMat[k]   (原 nextIs)
+		//   逆向段: prefix[k] = prefix[k-1] - nodeMat[k]   (原 lastIs)
+		const int cw_len = (int)oneContour.size(), ccw_len = (int)oneContourOpp.size();
+		const int base = _prefix_arena_used;
+		const int need = base + (cw_len + ccw_len) * MAT_NUMBER;
+		if ((int)_prefix_arena.size() < need)
+			_prefix_arena.resize(need);   // 罕见路径(首帧/更大图幅), 只在容量不足时发生
+		_prefix_arena_used = need;
+		double running[MAT_NUMBER], node_mat[MAT_NUMBER];
+		{
+			const Point &sp = oneContour[0];
+			const int seed_idx = dIDX(sp.x, sp.y);
+			data[seed_idx].arenaIdx = base;
+			calcNodeMat(sp.x, sp.y, running);  // setFirst: prefix(seed) = nodeMat(seed)
+			for (int j = 0; j < MAT_NUMBER; j++)
+				_prefix_arena[base + j] = running[j];
+		}
+		for (int k = 1; k < cw_len; k++)
+		{
+			const Point &p = oneContour[k];
+			const int blk = base + k * MAT_NUMBER;
+			data[dIDX(p.x, p.y)].arenaIdx = blk;
+			calcNodeMat(p.x, p.y, node_mat);
+			for (int j = 0; j < MAT_NUMBER; j++)
+			{
+				running[j] += node_mat[j];
+				_prefix_arena[blk + j] = running[j];
+			}
+		}
+		{
+			// 逆向段从种子的前缀出发(lastIs 的 `this` 首步是种子)
+			const Point &sp = oneContour[0];
+			calcNodeMat(sp.x, sp.y, running);
+			for (int k = 0; k < ccw_len; k++)
+			{
+				const Point &p = oneContourOpp[k];
+				const int blk = base + (cw_len + k) * MAT_NUMBER;
+				data[dIDX(p.x, p.y)].arenaIdx = blk;
+				calcNodeMat(p.x, p.y, node_mat);
+				for (int j = 0; j < MAT_NUMBER; j++)
+				{
+					running[j] -= node_mat[j];
+					_prefix_arena[blk + j] = running[j];
+				}
+			}
+		}
+
 		if (oneContourOpp.size() > 0)
 		{
 			Point temp;

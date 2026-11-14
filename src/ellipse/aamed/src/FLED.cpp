@@ -4,7 +4,7 @@
 
 FLED::FLED(int drows, int dcols)
 {
-	
+
 	_T_dp = sqrt(2.0);
 	_T_gradnum = 5;
 
@@ -14,10 +14,20 @@ FLED::FLED(int drows, int dcols)
 	_T_iou = 0.7;   // NMS IoU 门槛默认值, 与上游历史行为一致
 
 	dROWS = drows; dCOLS = dcols;
+	// 瘦身后的 Node_FC 只有链接三元组/位置/链上序号(32B), 无需逐像素矩阵初始化;
+	// Location 由 findContour 在追踪时写入。1080p 分配从 ~550MB 降到 ~65MB。
 	data = new Node_FC[dROWS*dCOLS];
-	for (int i = 0; i < dROWS; i++)
-		for (int j = 0; j < dCOLS; j++)
-			data[dIDX(i, j)] = Node_FC(i, j, PIXEL_SCALE);
+
+	// pow(double(v),3/4) 查找表: 原 Node_FC 构造在 550MB 初始化循环里算一遍就
+	// 再也不碰, 瘦身后这些表达式进了每帧热路径(findContour 前缀补算), 必须预计算。
+	const int tab_len = dROWS > dCOLS ? dROWS : dCOLS;
+	_pow3_tab.resize(tab_len);
+	_pow4_tab.resize(tab_len);
+	for (int v = 0; v < tab_len; ++v)
+	{
+		_pow3_tab[v] = pow(double(v), 3);
+		_pow4_tab[v] = pow(double(v), 4);
+	}
 
 	dls_C = Mat::zeros(6, 6, CV_64FC1);
 	//dls_C.at<double>(0, 2) = 0.5;
@@ -66,6 +76,8 @@ void FLED::initFrame()
 	edgeContours.clear();
 	dpContours.clear();
 	FSA_ArcContours.clear();
+	_prefix_arena.clear();  // 前缀 arena 每帧重建(容量保留)
+	_prefix_arena_used = 0;
 
 	detEllipses.clear();
 	detEllipseScore.clear();
@@ -951,6 +963,35 @@ void FLED::fitEllipse(double * data, double & error, cv::RotatedRect &res)
 
 
 
+
+// 单像素拟合矩阵即时求值。表达式与原 Node_FC(x, y, scale) 构造函数逐字相同,
+// 保证每个元素的浮点结果逐位一致(权重: x/y 为 PIXEL_SCALE 放大后的坐标)。
+// 与原构造的两点差异均不影响逐位一致性:
+//   1. pow(double(x),3/4) 以构造期预计算的查找表代替(表值 = 同一 pow 调用的结果,
+//      逐位相同; 原构造里这些 pow 在 550MB 初始化循环里跑, 若放回每帧热路径
+//      实测会让全流程慢 40%+);
+//   2. pow(scale, k) 因 scale 是编译期常量被折叠(100^k 均为精确值, 与运行期
+//      pow 结果一致)。
+void FLED::calcNodeMat(int x, int y, double *out_mat)
+{
+	const double x3 = _pow3_tab[x], x4 = _pow4_tab[x];
+	const double y3 = _pow3_tab[y], y4 = _pow4_tab[y];
+	out_mat[0] = x4 / 1e8;
+	out_mat[1] = 2 * x3*y / 1e8;
+	out_mat[2] = double(x)*x*y*y / 1e8;
+	out_mat[3] = 2 * x3 / 1e6;
+	out_mat[4] = 2 * double(x)*x*y / 1e6;
+	out_mat[5] = double(x)*x / 1e4;
+	out_mat[6] = 2 * double(x)*y*y*y / 1e8;
+	out_mat[7] = 4 * double(x)*y*y / 1e6;
+	out_mat[8] = 2 * double(x)*y / 1e4;
+	out_mat[9] = y4 / 1e8;
+	out_mat[10] = 2 * y3 / 1e6;
+	out_mat[11] = double(y)*y / 1e4;
+	out_mat[12] = 2 * double(x) / 1e2;
+	out_mat[13] = 2 * double(y) / 1e2;
+	out_mat[14] = 1;
+}
 
 void FLED::calCannyThreshold(cv::Mat &ImgG, int &low, int &high)
 {

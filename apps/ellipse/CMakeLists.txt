@@ -33,6 +33,12 @@ if(USE_AAMED)
     add_executable(aamed_demo aamed_demo.cpp)
     target_link_libraries(aamed_demo PRIVATE ${PROJECT_NAME}_aamed_adapter ${OpenCV_LIBS})
     sbm_copy_opencv_runtime(aamed_demo)
+
+    # AAMED 性能基准(直接链 aamed 以便读上游 DETAIL_BREAKDOWN 分段统计)
+    add_executable(aamed_bench aamed_bench.cpp)
+    target_link_libraries(aamed_bench PRIVATE aamed ${OpenCV_LIBS})
+    target_compile_features(aamed_bench PRIVATE cxx_std_17)
+    sbm_copy_opencv_runtime(aamed_bench)
 endif()
 
 # ---------- 两路横向对比基准（需要两路都编译） ----------

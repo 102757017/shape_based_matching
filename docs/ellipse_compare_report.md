@@ -110,3 +110,142 @@ cmake --build build-sse2  --config Release --target ellipse_compare -j 8
 
 可选参数：`--iters N`（默认 7）、`--threads T`（standard 路并行线程）、`--dump <dir>`。
 真实图可视化里：蓝=真值，绿=standard 检出，红=AAMED 检出。
+
+## 8. standard 路热点剖析与位等价优化（本轮）
+
+### 8.1 剖析脚手架自身的三个缺陷（修复前所有子阶段数据不可信）
+
+定位热点依赖 `SBM_ELLIPSE_PROFILE` 脚手架，本轮发现并修复了它的三个缺陷：
+
+1. **宏没传进库本体**：`SBM_ELLIPSE_PROFILE` 只定义给了 `ellipse_bench` exe，而计时器全在
+   `ellipse_detection` 库的 detect.cpp 里 —— 所有累加器被编译掉，profile 输出恒为 0。
+   现由 `ELLIPSE_BENCH_PROFILE` 选项向库 PUBLIC 传播。**注意默认值已从 ON 改为 OFF**：
+   宏一旦真正生效，`resolveThreads` 会强制单线程，默认 ON 会让全新配置的机器编出单线程
+   的生产 DLL（此前默认 ON 无害纯粹是因为这个接线缺陷让宏从未生效过）。剖析时显式
+   `-DELLIPSE_BENCH_PROFILE=ON` 重配即可。
+2. **`ScopedPhase` 成员未初始化**：顶层阶段（dest != null）不走 sub 分支，`sub_id_` 是栈上
+   垃圾值；析构时 `if (sub_id_ >= 0)` 命中就把顶层耗时灌进随机子阶段槽。表现为
+   `fit(arc_single)` "耗时 110ms、n=5"—— 实际是 5 个顶层阶段（共 ~110ms）全灌进了槽 0，
+   而真实单弧拟合只有 ~0.1ms。现于成员初始化列表统一置 -1。
+3. **计数器跨帧累加**：`sbmCounter` 与 `resetSbmCounters` 各持有独立的 function-local
+   static map，reset 清的是自己的空表，计数器从不清零（种子数 = 单帧值 × 运行轮数）。
+   现共享同一张表。
+
+另：逐像素/逐调用的 `SBM_SUBPHASE`（`iter_body`/`distFast_body`/`doinc`/`calcYAxis_body`，
+单帧 ~7 万次构造 = 2 次 now() + 按名查找）测量开销盖过被测对象，已改为纯计数器；
+`ellipse_bench` 打印的 "min" 曾是首轮耗时（`times.front()`），已改为真实最小值。
+
+### 8.2 热点分布（修复后，单线程 profile，900×600 case0/1.jpg）
+
+| 阶段 | 耗时 | 占比 |
+|---|---|---|
+| LSD 线段检测（lsdgroups 内） | ~100 ms | **75%** |
+| ├─ 种子循环（regionGrow ×77k） | ~60 ms | 大头 |
+| ├─ ll_angle 梯度+桶排 | ~19 ms | |
+| └─ rect_improve / refine / region2rect | ~7 ms | |
+| gradient（calculateGradient3） | ~15 ms | 12% |
+| candidate scan（EllipseIter 内点扫描） | ~9 ms | 7% |
+| refine（subdetect）/ clustering | ~2 ms | 1% |
+
+关键事实：**种子循环里 53% 的种子是"孤立种子"**（8 邻域无对齐候选，BFS 必然只长出
+1 像素即被 `min_reg_size` 丢弃），且原来每个种子一次 `make_shared<Lined>` 堆分配。
+
+### 8.3 本轮优化（全部位等价，5 张真实图签名逐字节一致，F1/mIoU 与第 2 节基线相同）
+
+1. **孤立种子快筛**：8 邻域（排除自身）无"未用且对齐"像素时，直接置 `used` 跳过整次
+   生长 —— 与原实现净副作用逐位一致（原实现同样只留下 `used[种子]=USED`）。
+2. **生长缓冲复用**：BFS 结果先写进调用方复用的 scratch vector，仅当区域 ≥ min_reg_size
+   才升级成堆上 Lined；77k 次堆分配 → ~700 次。
+3. **ll_angle 按列块并行**：原串行 push 序是 idy 外层/idx 内层，每线程处理连续 idy 段后
+   按序拼接即与串行逐位一致；max_grad 用 max 合并（精确）。profile 模式经 resolveThreads
+   强制单线程，不影响分阶段计时口径。
+
+standard 路生产口径（多线程自动，median of 10）：
+
+| 图 | 优化前 | 优化后 | 变化 |
+|---|---|---|---|
+| case0/1.jpg（900×600） | 124.8 ms | **89.9 ms** | **-28%** |
+| case0/2.jpg（640×480） | 30.5 ms | 25.6 ms | -16% |
+| case0/3.png（458×258） | 9.5 ms | 7.9 ms | -17% |
+| case1/test.png（600×473） | 47.4 ms | 42.9 ms | -10% |
+| case2/test.png（1445×532） | 61.1 ms | 57.2 ms | -6% |
+
+### 8.4 剩余空间（本轮未做，按预期收益排序）
+
+- **种子循环仍占 standard 路 ~50%**（case1 剖面：串行链 = 种子循环 23ms + refine 20ms，
+  其余阶段多线程下可被掩盖）。 tiled 分块并行种子循环（tile 内独立生长 + 合并）是下一个
+  大项，但**非位等价**（tile 边界处的区域生长与串行不同），需按仓库惯例做成 opt-in 开关
+  并用 ellipse_compare 的 F1/IoU 验证退化可接受。
+- refine（subdetect）串行且顺序依赖（接受候选后会抹除其内点的角度，后续候选不再复用），
+  不能安全并行。
+- sin/cos 查表可省每接受像素 3 次超越函数调用，但**不位等价**（浮点和序列变化会翻转
+  对齐判定的边界样本），收益 ~5ms/帧，性价比低。
+- **要实时就用 AAMED 路**（第 2 节：同图 6ms vs 90ms），standard 路的优化天花板有限；
+  走 AAMED 时记得复用 `sbm_aamed_create` 句柄（第 4 节的 550MB 预分配警告仍然有效）。
+
+## 9. AAMED 热点剖析与节点瘦身（位等价）
+
+### 9.1 分段数据（上游自带 DETAIL_BREAKDOWN, `apps/ellipse/aamed_bench.cpp`）
+
+第 5 节曾推断 AAMED 的耗时大头是"邻接矩阵构建 + flann 检索"，**这是错的**。给 AAMED
+建了 `aamed_bench`（直接链 aamed, 读上游 DETAIL_BREAKDOWN 分段统计）后实测
+（case0/1.jpg 900×600, 总 ~26ms）：
+
+| 阶段 | 耗时 | 占比 |
+|---|---|---|
+| **Pre-Processing**（高斯+Canny+findContours+BoldEdge） | ~20 ms | **73%** |
+| ├─ findContours（自研轮廓追踪） | ~15 ms | 47% |
+| ├─ Canny(OpenCV) | ~7 ms | 22% |
+| ├─ adaptApproxPolyDP + FSA_Segment（Arc Segmentation） | ~7 ms | 24% |
+| Arc Grouping（KD树/邻接矩阵/根弧搜索） | ~0.3 ms | <2% |
+| Ellipse Fitting + Validation | ~0.6 ms | <2% |
+
+1766×883（case3）同样：findContours 51%、Canny 19%、polydp 13%。AAMED 的耗时大头
+是**边缘侧**（Canny + 自研轮廓追踪 + RDP），分组/拟合/验证都极快。
+
+findContours 再细分：扫描环 ~1ms，**追踪 ~13ms/150k 边像素 ≈ 86ns/像素**。每步追踪
+在 `Node_FC::nextIs/lastIs` 里做 15 个 double 的链上前缀和更新（读 240B + 写 240B），
+而节点按 `dCOLS×272B` 行距分布（1080p 行距 ~480KB）—— 轮廓每跨一行就是一串缓存失效。
+
+### 9.2 节点瘦身（位等价）
+
+消费面清点后：`nodeMat`（单像素矩阵）只被前缀和读写；`nodesMat`（前缀和）只被
+`GetArcMat`（弧段端点差分）与 `clockwiseContour`（端点交换）消费。据此：
+
+1. `Node_FC` 从 272B 瘦身到 32B（链接三元组 + Location + edgeID + arenaIdx），
+   1080p 分配 **~550MB → ~65MB**，构造函数不再做逐像素矩阵初始化（首次调用延迟同步下降）。
+2. `nodeMat` 改为 `FLED::calcNodeMat(x,y)` 按需求值：表达式与原构造逐字相同，其中
+   `pow(double(v),3/4)` 用**构造期查找表**代替（表值 = 同一 pow 调用的结果，逐位相同；
+   曾试过直接把表达式放进每帧热路径，因 pow 开销实测反而慢 40%+，靠查表解决）。
+3. 前缀和表由 `findContour` 在轮廓追踪结束后沿点列**按原 nextIs/lastIs 的累加次序**
+   补算进帧级 `_prefix_arena`（顺向段加法/逆向段减法，运算序列与上游散写逐位一致）；
+   `clockwiseContour` 的端点交换、`GetArcMat` 的端点差分语义原样保留，只是存储换到
+   arena。arena 用已用计数写入（resize 的追加零填充是纯浪费）。
+
+**关键教训（v1 失败记录）**：第一版曾把"弧段矩阵 = 沿弧点列直接累加"当作端点差分的
+等价替换 —— 检测结果出现 4° 级角度偏移与增删椭圆。原因：拟合矩阵分量量级 ~1e12-1e16，
+前缀差分与直接累加的舍入差经病态拟合放大成决策翻转。**AAMED 管线对舍入是混沌的，
+优化必须逐位复现原浮点算术**，"数值等价"不够。v2 按原累加次序补算后 4 张测试图
+输出签名逐字节一致。
+
+### 9.3 效果（三轮交替 A/B, base vs v3 同机同轮）
+
+| 图 | base | 瘦身后 | 变化 |
+|---|---|---|---|
+| case0/1.jpg（900×600） | 30.9~33.0 ms | 22.7~25.7 ms | **~-23%** |
+| case0/2.jpg（640×480） | 19.7~27.4 ms | 17.1~19.1 ms | ~-13% |
+| case1/test.png（600×473） | 8.6~9.6 ms | 7.6~9.9 ms | 噪声内 |
+| case3/test.png（1766×883） | 65.4~70.0 ms | 57.1~61.7 ms | ~-10% |
+
+ellipse_compare 全套 F1/mIoU 与第 2 节基线逐项相同；smoke 全绿（DLL ABI 不受影响，
+Node_FC 是内部实现细节）。内存 550MB → 65MB 也让 `sbm_aamed_create` 的首次调用
+分配风险大幅下降（第 4 节警告随之缓解）。
+
+### 9.4 AAMED 剩余空间（本轮未做）
+
+- **findContours 追踪**仍是最大单项（~10ms/900×600）。位等价前提下剩余手段有限；
+  非位等价的分块并行（轮廓追踪按 tile 切分）需要 opt-in + IoU 验证，模式同 8.4。
+- **Canny(OpenCV) 7~12ms**：OpenCV 内部已优化；换边缘算法会改变下游一切结果，不值得。
+- **adaptApproxPolyDP / FSA_Segment / Validation**：各自 ~1-5ms，可按弧段/候选并行
+  （parallelFor + 按序合并），预计再 -15~20%，留待有真实多帧流需求时做。
+- 第 4 节的"两路互补融合"建议不变。

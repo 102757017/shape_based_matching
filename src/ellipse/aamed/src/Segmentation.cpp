@@ -157,6 +157,7 @@ void FLED::SegmentAnArc(vector<Point> &dpContour)
 
 void FLED::SortArcs(vector<vector<Point>> &detArcs)
 {
+	// 与上游一致: 按"弧段链长"(ed.edgeID - st.edgeID)降序 std::sort。
 	int arc_num = detArcs.size();
 	vector<int> arcs_edge_num(arc_num);
 	Point st, ed;
@@ -171,7 +172,7 @@ void FLED::SortArcs(vector<vector<Point>> &detArcs)
 	Node_FC *_tmpdata = data;
 	int tmpdCols = dCOLS;
 	sort(detArcs.begin(), detArcs.end(),
-		[&_tmpdata, &tmpdCols](vector<Point> &a1, vector<Point> &a2) 
+		[&_tmpdata, &tmpdCols](vector<Point> &a1, vector<Point> &a2)
 	{
 		Point st, ed;
 		st = a1[0], ed = a1.back();

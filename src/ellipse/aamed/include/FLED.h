@@ -120,7 +120,17 @@ protected:
 	void CreateArcSearchRegion(vector< vector<Point> > &fsaarcs);
 
 	vector< vector<Point> > edgeContours, dpContours, FSA_ArcContours;
-	
+	// 链上前缀和的帧级 arena(每帧 initFrame 清空 _prefix_arena_used, 容量跨帧复用)。
+	// 原 Node_FC 里 240B/像素的 nodeMat/nodesMat 常驻数组已移除: 追踪只写链接,
+	// 每条轮廓在追踪结束后由 findContour 沿点列"按原 nextIs/lastIs 的累加次序"
+	// 补算前缀和写入本 arena(逐位一致, 见 docs/ellipse_compare_report.md 第 9 节)。
+	// Node_FC::arenaIdx 指向该节点 15 元素块的起始下标。写入用 _prefix_arena_used
+	// 计数而不是 resize —— resize 追加的零填充是纯浪费的 memset。
+	vector<double> _prefix_arena;
+	int _prefix_arena_used = 0;
+	// pow(double(v),3/4) 的构造期查找表(calcNodeMat 用), 覆盖 row/col 两种下标范围
+	vector<double> _pow3_tab, _pow4_tab;
+
 	vector<double> detEllipseScore;
 
 	vector<ArcSearchRegion> asrs;
@@ -219,6 +229,9 @@ private:
 
 	vector< cv::Vec<double, MAT_NUMBER> > ArcFitMat;
 	void GetArcMat(vector< cv::Vec<double, MAT_NUMBER> > &arcfitmat, vector< vector<Point> > &fsa_arc);
+	// 单像素拟合矩阵的即时求值, 各元素与原 Node_FC(x,y,PIXEL_SCALE) 构造逐位一致。
+	// 原 Node_FC 里常驻的 nodeMat/nodesMat 数组(240B/像素)已移除, 改为按需计算。
+	void calcNodeMat(int x, int y, double *out_mat);
 
 	GroupPart<SORTDATA> fitComb_LR; 
 	typedef GroupPart<SORTDATA> GPSD;
