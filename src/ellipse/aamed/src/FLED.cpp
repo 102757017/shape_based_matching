@@ -128,7 +128,11 @@ void FLED::run_AAMED_WithoutCanny(Mat Img_G)
 	//t1 = cv::getTickCount();
 	uchar *_imgCanny = (uchar*)imgCanny.data;
 	//边缘轮廓查找，个数小于T_edge_num(参数自适应)将会被扔掉
-	findContours(_imgCanny);
+	// tile 并行轮廓追踪(opt-in): SBM_AAMED_TILED_TRACE=1 时启用, 行为见
+	// docs/ellipse_compare_report.md 第 9.5 节
+	static const bool sbm_tiled_trace = std::getenv("SBM_AAMED_TILED_TRACE") != NULL;
+	if (sbm_tiled_trace) findContoursTiled(_imgCanny);
+	else findContours(_imgCanny);
 
 
 	BoldEdge(_imgCanny, edgeContours); //将图像进行加粗，方便查找边缘点
@@ -296,7 +300,11 @@ void FLED::run_FLED(Mat Img_G)
 	//t1 = cv::getTickCount();
 	uchar *_imgCanny = (uchar*)imgCanny.data;
 	//边缘轮廓查找，个数小于T_edge_num(参数自适应)将会被扔掉
-	findContours(_imgCanny);
+	// tile 并行轮廓追踪(opt-in): SBM_AAMED_TILED_TRACE=1 时启用, 行为见
+	// docs/ellipse_compare_report.md 第 9.5 节
+	static const bool sbm_tiled_trace = std::getenv("SBM_AAMED_TILED_TRACE") != NULL;
+	if (sbm_tiled_trace) findContoursTiled(_imgCanny);
+	else findContours(_imgCanny);
 
 
 	BoldEdge(_imgCanny, edgeContours); //将图像进行加粗，方便查找边缘点

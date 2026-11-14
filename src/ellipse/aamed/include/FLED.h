@@ -112,6 +112,17 @@ public: // The public functions that used for Python.
 	}
 protected:
 	void findContours(uchar *_edge);
+	// findContours 的 tile 并行变体(opt-in: SBM_AAMED_TILED_TRACE=1):
+	// 按行条纹切分, 每线程在私有边图副本上扫自己的行区间并独立追踪(不写 data[],
+	// 轮廓链可由点列唯一重建), 串行后处理按序重建链与前缀 arena。
+	// 非位等价: 跨纹轮廓的吸收时序与串行不同, 会在相邻纹产生重复子链,
+	// 由像素归属图裁掉(先到先得); 需以 F1/IoU 验证(见报告第 9.5 节)。
+	void findContoursTiled(uchar *_edge);
+	// 只走路径不写 data[] 的轮廓追踪(tile 并行用): 输出合并点列(反转(ccw)+cw,
+	// 与串行 findContour 的 edgeContours 条目一致), 链接三元组可由点列唯一重建。
+	void findContourPath(const int Wise[8][2], const int antiWise[8][2], uchar *Edge,
+	                     int x, int y, vector<Point> &out_list,
+	                     vector<Point> &scratch_cw, vector<Point> &scratch_ccw);
 	void BoldEdge(uchar *_edge, const vector< vector<Point> > &edge_Contours);
 	void FSA_Segment(vector<Point> &dpContour);
 
@@ -130,6 +141,12 @@ protected:
 	int _prefix_arena_used = 0;
 	// pow(double(v),3/4) 的构造期查找表(calcNodeMat 用), 覆盖 row/col 两种下标范围
 	vector<double> _pow3_tab, _pow4_tab;
+	// tile 并行追踪的私有边图缓冲(每条纹一份, 容量跨帧复用, 见 findContoursTiled)
+	vector< vector<uchar> > _tiled_edge_buf;
+	// tile 并行的像素归属图(帧戳标记, 免每帧 memset): 跨纹轮廓会被相邻纹重复
+	// 追踪, 串行后处理按"条纹顺序先到先得"裁掉重复子链, 保证 data[] 链唯一
+	vector<int> _tiled_claim;
+	int _tiled_claim_frame = 0;
 
 	vector<double> detEllipseScore;
 

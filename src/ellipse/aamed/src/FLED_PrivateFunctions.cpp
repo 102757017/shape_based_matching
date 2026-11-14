@@ -34,7 +34,7 @@ void FLED::clockwiseContour(vector<Point> &antiContour)
 		data[step_idx].lastAddress = SigPot_Temp;
 		Idx_Dot = &(data[step_idx].nextAddress->Location);
 		step_idx = Idx_Dot->x*dCOLS + Idx_Dot->y;
-	}//最后一个点没有交换		
+	}//最后一个点没有交换
 	data[idxdHead].lastAddress = data[idxdHead].nextAddress;
 	data[idxdHead].nextAddress = NULL;
 	//后面参与计算均与起点终点有关，基本不会再涉及到内部矩阵元素，因此交换首尾重要信息
