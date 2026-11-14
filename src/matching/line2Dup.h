@@ -502,6 +502,15 @@ namespace line2Dup
         // 缓存实际使用的 ROI(内容相同但 ROI 变了也要重建)
         cv::Rect scene_cache_roi_;
         bool scene_cache_used_roi_ = false;
+        // (B-1)快速模式下 dx_/dy_ 只补算"匹配包围盒并集"涉及的 tile 时, 这里记录
+        // 实际有效的范围。match(img, MatchParams) 据此把 ICP 场景 ROI 夹到已覆盖
+        // 范围内(refine 永远读不到未写区域); 全图补算/非快速模式下保持 invalid。
+        cv::Rect icp_dxy_covered_;
+        bool icp_dxy_covered_valid_ = false;
+        // (B-1)跨帧自适应门控: 上一帧的"匹配并集 tile 覆盖率"是否小到值得延迟
+        // Sobel(盈亏点约 40%, 低于它才省得多于 pass-2 的 tile 拷贝开销)。
+        // 只影响性能决策不影响正确性; 视频流/重复匹配下覆盖率稳定, 一帧后即收敛。
+        bool dxy_defer_next_ = true;
         // "点云是否需要重建"的判定(refine 里的内容比对 + ROI 对比)每帧只做一次:
         // refine 会被逐结果/逐用途调用多次, N 个结果重复 N 次 6MB 级 memcmp 是白付。
         // 低层 match() 开新帧时把 check_done_ 置回 false, 本帧第一次 refine() 做
@@ -550,6 +559,9 @@ namespace line2Dup
         // 注意: Detector 非线程安全(与 fusion_buffers 同理), 单实例串行使用。
         std::vector<std::vector<LinearMemories>> lm_pool_;   // [level][0][ori]
         std::vector<cv::Mat> sobel_pool_a_, sobel_pool_b_, pyrdown_pool_, dxy_pool_;
+        // (B-1)快速模式 ROI 补算 Sobel 时的死输出(Sxy 平面, 快速模式无人读,
+        // 仅为满足 process 的出参契约), 跨帧复用避免每帧分配
+        cv::Mat sobel_sink_;
 
         // 只在最粗层做全图粗搜, 把每个模板的候选缓存下来。
         // 候选需要在构建细层响应图之前就拿到, 因此从 matchClass 里提前了出来。

@@ -1170,6 +1170,17 @@ static bool icp_scene_roi_enabled(){
 // 模型的邻域读取, 取 32px 是 max_dist_diff(4px) 的 8 倍, 足够安全。
 static constexpr int ICP_SCENE_ROI_MARGIN = 32;
 
+// (B-1)快速模式下把 L0 的 Sobel/dxy 裁到候选邻域(opt-in, 默认关)。
+// 语义说明: 旧路径的内部 tile 缓冲会延伸到图像外, 处理区边界 1px 环上的
+// dx_/dy_ 用"部分卷积核"算出的虚拟值; ROI 补算从图像尺寸的 deposit 读输入,
+// 环外只能补零 —— 因此开启后边界环(第 0/最后一行、列)的梯度与旧路径不同,
+// 环内逐位一致。只影响目标贴近图像边缘时的 ICP 场景环上点(实测位姿影响
+// ~1e-4°, 低于 ICP 自身运行间噪声)。置 1 接受该语义换取小目标场景 1~2ms。
+static bool fast_dxy_roi_enabled(){
+    static const bool v = env_flag("SBM_FAST_DXY_ROI", false);
+    return v;
+}
+
 /****************************************************************************************\
 *                        候选区域驱动的局部响应图 (ROI response map)                                               *
 \****************************************************************************************/
@@ -1302,8 +1313,10 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
     dy_ = cv::Mat();
     // 新的一帧开始, 上一帧的"ICP 场景 ROI 待建"标记随之作废
     // (match(img, MatchParams) 会在精修前按本帧结果重新计算);
-    // 场景缓存"是否需重建"的判定结论同理作废, 本帧第一次 refine() 重新判定。
+    // 场景缓存"是否需重建"的判定结论同理作废, 本帧第一次 refine() 重新判定;
+    // 快速模式的"dx_/dy_ 只算 ROI"覆盖标记同样作废(本帧快速路径会重设)。
     icp_scene_roi_pending_valid_ = false;
+    icp_dxy_covered_valid_ = false;
     scene_cache_check_done_ = false;
 
 #ifdef DEBUG_MATCH_TIME
@@ -1334,6 +1347,12 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
     // 快速模式(SBM_SKIP_FINE_LEVEL=1): 细层响应图与 march-up 全部跳过,
     // 粗层候选经阈值过滤后直接作为结果返回(位姿由上层 ICP 兜底精修)。
     const bool skip_fine = skip_fine_level_enabled() && levels > 1;
+    // (B-1)快速模式 + ICP 时, L0 的 Sobel/dxy 不随前缀全图算: 前缀只算到 Gauss,
+    // 等粗层候选确定后按"匹配包围盒并集"涉及的 tile 补跑(见阶段 5 快速分支)。
+    // 是否延迟由跨帧门控 dxy_defer_next_ 决定(上一帧覆盖率小才延迟)。
+    // dx_/dy_ 全图版只有 ICP 用, 而场景点云本来就只需候选邻域。
+    const bool defer_l0_sobel = skip_fine && set_produce_dxy
+                                && fast_dxy_roi_enabled() && dxy_defer_next_;
 
     // 每层前缀的输出(两张 Sobel 图)与下采样图。前缀对整幅图只算一次,
     // 之后各层后缀都从这些缓存图里取 tile; 由于缓存里每个像素都是完整的
@@ -1380,8 +1399,9 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
         if(produce_dxy){
             dxy_pool_[0].create(src_at[cur_l].size(), CV_16S);
             dxy_pool_[1].create(src_at[cur_l].size(), CV_16S);
-            // 无需置零: Sobel3x1WithDxy 节点按 tile 全覆写 dx_/dy_(tile 并集=整幅图),
-            // 旧代码的 setTo(0) 是每帧 ~1ms 的死功。
+            // 无需置零: Sobel3x1WithDxy 节点按 tile 覆写 dx_/dy_(全图模式 tile 并集=
+            // 整幅图; B-1 快速模式只写 ROI, 未覆盖区域保持跨帧缓冲的旧内容, 反正
+            // 场景 ROI 会夹到已覆盖范围)。旧代码的 setTo(0) 是每帧 ~1ms 的死功。
             dx_ = dxy_pool_[0];
             dy_ = dxy_pool_[1];
         }
@@ -1392,9 +1412,10 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
 
         simple_fusion::ProcessManager manager(fusion_buffers, tileRows, tileCols);
         manager.set_num_threads(num_threads_);
-        // 快速模式下细层不需要 Sobel(响应图不建, ICP 不用梯度时可整段省掉);
+        // 快速模式下细层不需要 Sobel(响应图不建); L0 的 Sobel 即使 ICP 需要梯度
+        // 也不随前缀全图算, 等候选确定后按 ROI 补跑(defer_l0_sobel);
         // 最粗层的 Sobel 是后缀链的输入, 必须保留。
-        const bool drop_sobels = skip_fine && !is_coarsest && !produce_dxy;
+        const bool drop_sobels = skip_fine && !is_coarsest && (!produce_dxy || defer_l0_sobel);
         appendPrefixNodes(manager, src_at[cur_l], pyrdown_at[cur_l], need_pyr,
                           produce_dxy, dx_, dy_, !drop_sobels);
         if(is_coarsest){
@@ -1407,7 +1428,8 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
             manager.arrange(imgRows, imgCols);
             if(drop_sobels){
                 // 链尾是 Gauss5x1withPyrdown(输出 CV_16S), 拿 sobel_a 的缓冲接住
-                // 无用的平滑图输出, 仅满足 process 的出参契约。
+                // 平滑图输出: B-1 快速模式下阶段 5 还要拿它做 ROI Sobel 的输入
+                // (真不用梯度时它就是死输出), 仅满足 process 的出参契约。
                 manager.process({src_at[cur_l]}, {sobel_a[cur_l]});
             }else{
                 manager.process({src_at[cur_l]}, {sobel_a[cur_l], sobel_b[cur_l]});
@@ -1553,6 +1575,72 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
                 matches.insert(matches.end(), cands.begin(), cands.end());
             }
         }
+
+        // ---- (B-1)dx_/dy_ 按"匹配包围盒并集"补算(opt-in: SBM_FAST_DXY_ROI=1) ----
+        // L0 前缀在本帧延迟了 Sobel 时(defer_l0_sobel), 候选确定后把两个 Sobel
+        // 节点按候选并集(外扩 ICP_SCENE_ROI_MARGIN, 与 match(params) 的场景 ROI
+        // 同口径)涉及的 tile 补跑。tile 机制保证覆盖区域内部与全图计算逐位一致
+        // (每 tile 独立重算 halo), 未覆盖区域不写。
+        // 覆盖率门控: pass-2 的 tile 拷贝开销约 1 个节点层, 盈亏点约 40% —— 覆盖率
+        // 高时补算反而亏, 结论存入 dxy_defer_next_ 让下一帧走全图路径。本帧已延迟
+        // 而覆盖率又大(首帧误判/场景突变)时兜底全图补跑一次, 保证 refine 拿到完整
+        // 梯度; 代价有界, 下一帧起自动回到旧全图路径(逐位一致)。
+        // 注意: partial 补算后 dx_/dy_ 只在并集内有效, ICP 场景构建必须限定在该
+        // 范围内 —— 覆盖范围记入 icp_dxy_covered_, match(img, MatchParams) 会把
+        // 场景 ROI 夹进去, 即本模式隐含了 SBM_ICP_SCENE_ROI 的场景语义(本就只该
+        // 如此: ICP 只查询匹配邻域内的场景点)。
+        if (set_produce_dxy && fast_dxy_roi_enabled() && skip_fine && !matches.empty())
+        {
+            cv::Rect union_rect;
+            for (size_t i = 0; i < matches.size(); ++i)
+            {
+                const Template& t = getTemplates(matches[i].class_id, matches[i].template_id)[0];
+                cv::Rect r(matches[i].x - ICP_SCENE_ROI_MARGIN, matches[i].y - ICP_SCENE_ROI_MARGIN,
+                           t.width + 2 * ICP_SCENE_ROI_MARGIN, t.height + 2 * ICP_SCENE_ROI_MARGIN);
+                union_rect = (i == 0) ? r : union_rect | r;
+            }
+            union_rect &= cv::Rect(0, 0, sizes[0].width, sizes[0].height);
+            if (!union_rect.empty())
+            {
+                // 与 ProcessManager::arrange 一致的 tile 网格算术
+                const int grid_rows = (sizes[0].height + tileRows - 1) / tileRows;
+                const int grid_cols = (sizes[0].width + tileCols - 1) / tileCols;
+                const int r0 = union_rect.y / tileRows;
+                const int r1 = (union_rect.y + union_rect.height - 1) / tileRows;
+                const int c0 = union_rect.x / tileCols;
+                const int c1 = (union_rect.x + union_rect.width - 1) / tileCols;
+                const int active = (r1 - r0 + 1) * (c1 - c0 + 1);
+                const int total = grid_rows * grid_cols;
+                const bool coverage_small = active * 100 < total * 40;
+                dxy_defer_next_ = coverage_small;   // 下一帧的延迟决策(跨帧状态)
+                if (roi_verbose())
+                    std::cout << "[roi] fast dxy: tiles " << active << "/" << total
+                              << ", defer_next=" << dxy_defer_next_ << std::endl;
+                if (defer_l0_sobel)
+                {
+                    simple_fusion::ProcessManager manager(fusion_buffers, tileRows, tileCols);
+                    manager.set_num_threads(num_threads_);
+                    std::vector<std::shared_ptr<simple_fusion::FilterNode>>& nodes = manager.get_nodes();
+                    nodes.push_back(std::make_shared<simple_fusion::Sobel1x3SxxSyxNode_16S_16S>());
+                    nodes.push_back(std::make_shared<simple_fusion::Sobel3x1SxySyyNodeWithDxy_16S_16S>(dx_, dy_));
+                    sobel_sink_.create(sizes[0].height, sizes[0].width, CV_16S);
+                    if (coverage_small)
+                    {
+                        icp_dxy_covered_ = union_rect;
+                        icp_dxy_covered_valid_ = true;
+                        manager.arrange(sizes[0].height, sizes[0].width, std::vector<cv::Rect>{union_rect});
+                    }
+                    else
+                    {
+                        manager.arrange(sizes[0].height, sizes[0].width);   // 兜底全图补跑
+                    }
+                    // 链尾 WithDxy 节点把 sxy/syy 写到 out_v(cur_roi): 快速模式下细层
+                    // 响应图不建, 这两个平面无人读, sobel_b[0]/sobel_sink_ 只是死输出池。
+                    manager.process({sobel_a[0]}, {sobel_b[0], sobel_sink_});
+                }
+                // !defer_l0_sobel: 本帧前缀已全图算过 Sobel, 只更新门控, 无事可做
+            }
+        }
     }
     else
         for (size_t i = 0; i < works.size(); ++i)
@@ -1688,7 +1776,9 @@ std::vector<Match> Detector::match(Mat source, const MatchParams& params)
         // SBM_ICP_SCENE_ROI=1: 场景点云只需覆盖各结果邻域的并集。
         // 结果只会查询自身附近的场景点(max_dist_diff=4px), 并集外扩 32px 后
         // 点云与全图构建对 ICP 完全等效, 但 Canny/facet/KD-tree 的开销按面积缩减。
-        if (icp_scene_roi_enabled())
+        // (B-1)快速模式下 dx_/dy_ 只在候选邻域(icp_dxy_covered_)内有效, 场景 ROI
+        // 必须夹进该范围 —— 快速模式隐含开启场景 ROI, 否则 refine 会读到未写区域。
+        if (icp_scene_roi_enabled() || icp_dxy_covered_valid_)
         {
             cv::Rect union_rect;
             for (size_t i = 0; i < ms.size(); ++i)
@@ -1699,6 +1789,8 @@ std::vector<Match> Detector::match(Mat source, const MatchParams& params)
                 union_rect = (i == 0) ? r : union_rect | r;
             }
             union_rect &= cv::Rect(0, 0, dx_.cols, dx_.rows);
+            if (icp_dxy_covered_valid_)
+                union_rect &= icp_dxy_covered_;   // 只能用到实际已算出梯度的范围
             if (!union_rect.empty()){
                 icp_scene_roi_pending_ = union_rect;
                 icp_scene_roi_pending_valid_ = true;

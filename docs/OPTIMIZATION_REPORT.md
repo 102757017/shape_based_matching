@@ -187,3 +187,41 @@ SBM_ICP_SCENE_ROI=1      # ICP 场景点云按匹配邻域并集构建(结果不
 注意测量噪声：本机连续压测时前几轮读数系统性偏高（14.5+ms），冷却后回落到 10.7ms——跨会话对比务必同状态多轮取最小。
 
 五轮后的剩余方向（与四轮遗留一致，均未实施）：快速模式 Sobel/dxy 裁到候选 ROI（~2ms，风险中）；facet 场景模型去堆分配 + SIMD（只惠及视频流每帧重建路径）；KDTree build_tree 层内并行；tile 尺寸调参。GPU 路径核实结论：`init_Scene_kdtree_cuda` 只有声明无定义、匹配主链无 CUDA 实现，只能加速 ~1ms 级的 ICP，投入产出比低。
+
+# 六轮：B-1 快速模式 Sobel/dxy ROI 补算（opt-in）
+
+五轮遗留的「快速模式把 L0 的 Sobel/dxy 裁到候选 ROI」落地为 **opt-in**（`SBM_FAST_DXY_ROI=1`，默认关）。已实现并验证，先说结论：**case3 上零收益（门控自动回退），case1 上 -6.6%，小目标场景预期 1~2ms；默认路径全程逐位一致。**
+
+## 实现结构（两段式）
+
+- 前缀在快速模式下只算到 Gauss（`drop_sobels` 扩展到 L0+produce_dxy），Gauss 输出（平滑图）借道 `sobel_a[0]` 沉积为全图 deposit（该输出本来是死输出，现在成为 pass-2 的输入）。
+- 粗层候选确定后，pass-2 = 单独一个 ProcessManager 跑 `[Sobel1x3, Sobel3x1WithDxy]` 两个节点，`arrange(h, w, {候选并集})` 只处理并集涉及的 tile。tile 机制保证**覆盖区域内部与全图计算逐位一致**（每 tile 独立重算 halo，deposit 已用 numpy 教科书模型证明 0 差异）。
+- `icp_dxy_covered_` 记录实际覆盖范围，`match(img, MatchParams)` 把 ICP 场景 ROI 夹进该范围——**本模式隐含 SBM_ICP_SCENE_ROI 的场景语义**（ICP 只查询匹配邻域内的场景点，本就该如此），否则 refine 会读到未写区域。
+
+## 语义发现（本轮最重要的知识）：处理区边界 1px 环
+
+default 路径的内部 tile 缓冲带 halo 延伸到图像之外，边界环（第 0/最后一行、列）上的 Sobel 读到的是**部分卷积核对图像内像素算出的"虚拟值"（非零）**；ROI 补算从图像尺寸的 deposit 读输入，环外只能补零。实测差异**全部**落在环上（dx 2417 / dy 3902 像素，off-ring=0 已程序化证明，|Δ|≤87），环内逐位一致。后果仅当目标贴近图像边缘时，ICP 场景在环上的边缘点可能不同（实测位姿影响 ~1e-4°，低于 ICP 自身运行间非确定性 ~1e-5°）。这是 opt-in 的直接原因；`SBM_FAST_DXY_ROI=0` 随时退回旧路径。
+
+要消除环差异只有两条路，均否决：pass-2 从源图重算整条 5 节点链（逐位一致但要在 ROI tile 上重付 Gauss，盈亏点约 29% tile，case3 覆盖 83% 反而亏）；或给 PM/WithDxy 节点加"全局坐标偏移"契约让扩展网格对齐 dx_（侵入节点基类与 special-header 协议）。
+
+## 跨帧覆盖率门控
+
+pass-2 的 tile 输入拷贝约 1 个节点层开销，盈亏点约 40% tile。门控 `dxy_defer_next_` 记录上一帧结论（跨帧状态，只影响性能不影响正确性）：覆盖小 → 下帧延迟 Sobel 走 ROI 补算；覆盖大 → 下帧走旧全图前缀。本帧已延迟而覆盖率又大（首帧误判/场景突变）时兜底全图补跑一次，保证 refine 完整。**门控收敛后与旧路径逐位一致**（case3 第 3 帧 dump 已程序化证明 0 差异）。
+
+## 实测（本机 i5-8250U，`--repeat 15` 取最小）
+
+| 配置 | B-1 关 | B-1 开 | 说明 |
+|---|---|---|---|
+| case3 fast+ROI | 6.69 ms | 6.74 ms | 覆盖 83% → 门控回退，第 1 帧付费后无差异；结果逐位一致 |
+| case1 fast+ROI | 3.81 ms | **3.56 ms** | 覆盖小 → 命中延迟路径；精修位姿开/关**逐位一致** |
+
+## 验证矩阵
+
+- dx_/dy_ 逐位 dump 对比（pybind 直读）：default vs fast(关) **全图 0 差异**；default vs fast(开, 第 3 帧) **0 差异**；fast(开, 第 1 帧) off-ring=0。（本节用的临时 harness 已固化为 `scripts/check_gradients.py`，已挂入 smoke。）
+- case1 开/关精修位姿逐位一致；case3 开/关结果逐位一致（score 98.44 → (884.95, 467.78, 333.413)）。
+- `scripts/smoke.bat` 全绿（模式等价 dpos=0.00px、平移同步精确、ABI 通过）。
+- 测量注意：ICP 存在 ~1e-5° 的运行间非确定性（同路径同输入两次运行位姿即有差异），任何低于该量级的位姿对比都是噪声。
+
+## 剩余方向（更新）
+
+facet 场景模型去堆分配 + SIMD（视频流每帧重建路径）；KDTree build_tree 层内并行；tile 尺寸调参。若未来出现"目标经常贴图像边缘 + 小 ROI"的组合需求，可重启"扩展网格 + PM 全局偏移契约"方案消除环差异。

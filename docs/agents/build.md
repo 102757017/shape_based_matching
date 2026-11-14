@@ -119,6 +119,9 @@ scripts\smoke.bat
   case3 与 case1 各查一对），② 场景平移（`--shift 64 48`）后精修位置同步平移
   （≤8px），后者是 ICP 场景缓存 staleness 的回归（旧的"数据指针相同=内容相同"
   判据缺陷会被它机械捕获），③ python 绑定冒烟（.pyd 导入 + 加载模板 + 一次匹配）；
+  `check_gradients.bat`（**梯度级逐位回归**：default vs fast 的 dx_/dy_ 必须全图
+  0 差异——捕获位姿断言看不到的 fusion 链偏差；边界环差异的语义见
+  `docs/agents/fusion-internals.md`，需接受时给脚本传 `--allow-ring`）；
   最后是可选的 ABI 契约检查 `check_abi.bat`。
 - 任一项不满足即打印 `[FAIL]` 并退出非 0，同时把程序输出 dump 出来便于排查
   （check_result 的日志在 `%TEMP%\sbm_check_result\`）。
@@ -130,8 +133,10 @@ scripts\smoke.bat
 ## 七、性能剖析与调优开关
 
 匹配耗时几乎全部在 `Detector::match` 内部的"响应图构建"上（fusion 流水线，逐像素
-算梯度方向直方图 + 量化 + 线性化），模板相似度计算只占很小一部分。定位耗时时按下面
-的顺序开开关：
+算梯度方向直方图 + 量化 + 线性化），模板相似度计算只占很小一部分。**改动 fusion
+节点 / ProcessManager / 链组装，或需要论证数值逐位一致时，先读
+`docs/agents/fusion-internals.md`（tile 语义、缓冲布局、边界环虚拟值、等价性论证依据）**。
+定位耗时时按下面的顺序开开关：
 
 ```bat
 REM 1) 分层看：每层金字塔的响应图构建 vs 模板匹配的耗时
@@ -146,6 +151,7 @@ cmake -S . -B build -DSBM_FUSION_PROFILE=ON
 |---|---|
 | `SBM_SKIP_FINE_LEVEL=1` | 快速模式：最粗层粗搜出候选后直接返回（score=粗层得分，系统性略高），位姿由 ICP 兜底；case3 实测 24ms → 15ms |
 | `SBM_ICP_SCENE_ROI=1` | ICP 场景点云按匹配邻域并集构建（结果不变）；配合 facet 并行化，场景构建 21ms → 6ms |
+| `SBM_FAST_DXY_ROI=1` | （opt-in，默认关）快速模式下 L0 的 Sobel/dxy 只按候选邻域 tile 补算。边界环 1px 的梯度语义与旧路径不同（环内逐位一致），且隐含场景 ROI 语义；含跨帧覆盖率门控（约 40% tile 为盈亏点），case1 实测 -6.6%，详见报告六轮章节 |
 | `SBM_ROI_VERBOSE=1` | 打印每层 tile 覆盖率、粗层候选数与场景点云构建耗时 |
 
 两个开关默认都是 `OFF`。关掉时既不打印，也不再为每次节点 update 取时间戳。
@@ -222,6 +228,12 @@ cmake -S . -B build -DSBM_FUSION_PROFILE=ON
    ICP 场景缓存"是否需重建"判定（memcmp 内容比对）每帧只做一次——原来 N 个结果
    逐个 refine 就重复 N 次；③ `Spreadnx1Node` 每行 vector 改栈数组。case3 默认
    12.5 → **~10.7ms**，fast+ROI 8.4 → **6.4ms**，结果逐位一致，smoke 全绿。
+11. **（六轮）B-1 快速模式 Sobel/dxy ROI 补算**（opt-in `SBM_FAST_DXY_ROI=1`，默认关，
+    详见报告六轮章节）：前缀只算到 Gauss，候选确定后按候选并集 tile 补跑两个
+    Sobel 节点，`icp_dxy_covered_` 夹持场景 ROI。处理区边界 1px 环的梯度语义与
+    旧路径不同（环内逐位一致），故 opt-in；跨帧覆盖率门控（盈亏点 ~40% tile）
+    使大覆盖场景自动回退旧路径（门控收敛后逐位一致）。case1 fast -6.6%，
+    case3 无收益无回退。
 
 试过但**没有收益**、别再重复的方向（都实测过）：
 
