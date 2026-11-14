@@ -8,7 +8,8 @@
 build/
 # build-sse2/ 是 SSE2 变体的独立 CMake 构建目录
 build-sse2/
-# out/ 是 Visual Studio 默认输出目录 (.obj / .pdb / .bin)
+# out/ 是 Visual Studio 的默认输出目录 (.obj / .pdb / .bin)
+# 本仓库 CMakeSettings.json 的 buildRoot 已改指 build\vs\，此条目保留防旧配置残留
 out/
 CMakeFiles/
 CMakeCache.txt
@@ -86,6 +87,7 @@ Desktop.ini
 
 # 各机器本地的依赖路径覆盖（由 scripts/configure.local.bat.example 复制而来，不进仓库）
 scripts/configure.local.bat
-bench_out/
-bench_out_*/
+# bench_json 训练产物（模板 yaml / 预览图），由 bench/*.json 的 save_dir 指定,
+# 统一收敛在 results/bench/ 下（results/ 里其余文件是有意入库的示例输出）
+results/bench/
 *.o

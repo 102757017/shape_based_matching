@@ -35,4 +35,4 @@
 ## 报告与文档指针
 
 - `OPTIMIZATION_REPORT.md`（根目录，本文件即指针）→ `docs/OPTIMIZATION_REPORT.md`：性能优化结论、加速比、已修复缺陷根因、bench_json 与 `SBM_*` 环境变量用法。**触发：性能 / 回归 / 缺陷根因相关时查阅。**
-- 基准配置已集中到 `bench/`（`bench/bench.json` 等），由 `apps/matching/bench_json.cpp` 读取。
+- 基准配置已集中到 `bench/`（`bench/bench.json` 等），由 `apps/matching/bench_json.cpp` 读取；训练产物落在 `results/bench/<变体>/`（git 忽略），不要在仓库根目录新建散落的输出目录。

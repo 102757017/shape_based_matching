@@ -1,6 +1,6 @@
 {
   "class_id": "part",
-  "save_dir": "bench_out_p16",
+  "save_dir": "results/bench/part_p16",
   "train": {
     "image": "test/case3/train.png",
     "roi": [

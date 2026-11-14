@@ -11,6 +11,12 @@ cd shape_based_matching
 REM 1) 准备本机依赖路径（每台机器做一次）
 copy scripts\configure.local.bat.example scripts\configure.local.bat
 REM   然后编辑 configure.local.bat，填入本机的 OpenCV_DIR / EIGEN3_ROOT / PYTHON_EXECUTABLE
+REM   注意：configure.local.bat 必须纯 ASCII（cmd 按系统代码页解析，中文注释会被
+REM   撕碎成乱码命令）——与 configure.bat 头部的同一约定一致。所有 .bat 同理，
+REM   且必须 CRLF 行尾（LF-only 文件的多行 if 块会解析失败）、块内 echo/REM 行
+REM   不出现括号（会被当成块结束符，configure.bat 头部有同一警告）。
+REM   scripts 下 python 脚本的 stdout 一律 ASCII 英文（check_abi.py /
+REM   check_result.py 先例）：GBK 控制台打印 UTF-8 中文会变乱码，中文只放源码注释。
 
 REM 2) 配置 + 构建（VS/cmake/ninja 由脚本自动定位，无需手动加 PATH）
 scripts\configure.bat
@@ -18,6 +24,18 @@ scripts\build.bat
 ```
 
 产物在 `build/` 下（exe / dll / pyd 等）。
+
+单目标增量构建（改了某个文件后快速重编验证用，不必全量 build.bat）：
+
+```bat
+scripts\build_target.bat shape_based_matching_bench_json
+REM 默认树是 build\；要编 VS CMakeSettings 生成的树则传第二个参数，例如：
+scripts\build_target.bat shape_based_matching_c build\vs\x64-Debug
+```
+
+> 本机已配置好的构建树看哪个目录下有 `CMakeCache.txt`（脚本官方树是根
+> `build\`，VS"打开文件夹"的树在 `build\vs\<配置>\`——CMakeSettings.json 的
+> buildRoot 已从旧的 out\build 改过来，out\build 已废弃删除；两棵树互不共享缓存）。
 
 ## 二、依赖注入的两种方式（任选其一，脚本优先读本地文件）
 
@@ -62,6 +80,11 @@ scripts\build.bat
   的库改为**只编 `.cpp`、排除 `.cu`**（原上游无条件把 `.cu` 编入库，会在无 nvcc
   的机器上 configure 失败）。CUDA 入口都由 `#ifdef CUDA_ON` 守卫，OFF 走 CPU 分支。
   装了 CUDA Toolkit 的机器可恢复为原行为并开 `USE_CUDA=ON`。
+- `src/cuda_icp/scene/kdtree_scene/kdtree_scene.{h,cpp}`：`init_Scene_kdtree_cpu`
+  追加了带默认值的 `offset_x/offset_y` 参数（dx/dy 是大图的 ROI 视图时把点云坐标
+  平移回全图坐标系），并把亚像素 facet 循环 OpenMP 并行化（逐点独立、按索引写入，
+  结果与串行逐位一致）。供 ICP 场景 ROI 裁剪（`SBM_ICP_SCENE_ROI`）使用；
+  默认参数下行为与上游一致。
 
 ## 五、本机（开发机 A）示例路径（仅作格式参考，非通用值）
 
@@ -90,8 +113,15 @@ scripts\smoke.bat
 
 - 它依次调用 `configure.bat`、`build.bat`（均为增量，已配置/已构建时很快），
   再以 `--no-view` 非交互方式运行 `shape_based_matching_test --case case1`。
-- 断言两条：程序退出码为 0，且输出含完成标记 `test end`。
-- 任一项不满足即打印 `[FAIL]` 并退出非 0，同时把程序输出 dump 出来便于排查。
+- 断言三条：程序退出码为 0，且输出含完成标记 `test end`；
+  `check_result.bat`（bench_json 驱动的**语义级回归**）——① 默认链路与快速模式
+  （`SBM_SKIP_FINE_LEVEL=1 + SBM_ICP_SCENE_ROI=1`）精修位姿一致（≤2px/≤0.5°，
+  case3 与 case1 各查一对），② 场景平移（`--shift 64 48`）后精修位置同步平移
+  （≤8px），后者是 ICP 场景缓存 staleness 的回归（旧的"数据指针相同=内容相同"
+  判据缺陷会被它机械捕获），③ python 绑定冒烟（.pyd 导入 + 加载模板 + 一次匹配）；
+  最后是可选的 ABI 契约检查 `check_abi.bat`。
+- 任一项不满足即打印 `[FAIL]` 并退出非 0，同时把程序输出 dump 出来便于排查
+  （check_result 的日志在 `%TEMP%\sbm_check_result\`）。
 - 未来要上 CI，直接加一个 job 调这一个文件即可，无需另写逻辑。
 
 > 注：它覆盖的是「demo 能编译并跑通自洽测试」这一基本回归；不覆盖 ICP 开关、
@@ -110,6 +140,14 @@ REM 2) 再往下钻：fusion 每个算子、每个线程的耗时（输出噪声
 cmake -S . -B build -DSBM_FUSION_PROFILE=ON
 ```
 
+匹配内部的观测 / 行为开关（环境变量，详见 `docs/OPTIMIZATION_REPORT.md`）：
+
+| 变量 | 作用 |
+|---|---|
+| `SBM_SKIP_FINE_LEVEL=1` | 快速模式：最粗层粗搜出候选后直接返回（score=粗层得分，系统性略高），位姿由 ICP 兜底；case3 实测 24ms → 15ms |
+| `SBM_ICP_SCENE_ROI=1` | ICP 场景点云按匹配邻域并集构建（结果不变）；配合 facet 并行化，场景构建 21ms → 6ms |
+| `SBM_ROI_VERBOSE=1` | 打印每层 tile 覆盖率、粗层候选数与场景点云构建耗时 |
+
 两个开关默认都是 `OFF`。关掉时既不打印，也不再为每次节点 update 取时间戳。
 
 测量本身要注意几点：
@@ -125,6 +163,9 @@ cmake -S . -B build -DSBM_FUSION_PROFILE=ON
   set SBM_FUSION_THREADS=8
   ```
   这个值原来写死是 4，在 6 核以上的机器上会浪费算力。
+- **`SBM_FUSION_PROFILE=ON` 的探针本身有可观测开销**（每次节点 update 取时间戳），
+  开着它测出的所有数字都系统性偏高。定位完热点后务必关掉再采终值，
+  且跨轮对比必须同探针状态。
 
 ## 八、本仓库已做过的性能优化（避免重复劳动 / 回退）
 
@@ -160,6 +201,23 @@ cmake -S . -B build -DSBM_FUSION_PROFILE=ON
    取最小值）case3 的 `match()` 从 27.7ms 降到 23.6ms（约 -15%），case1 从 8.5ms 降到
    8.0ms；开关前后的匹配结果逐项一致（ICP 角度仅有 1e-8 量级差异）。
 
+6. **（三轮）角度步距 1°→3°**（`bench/bench.json`）：case3 的 361→121 个模板，粗搜/训练
+   同步缩减，检测结果与 1° 版逐位一致（ICP 把角度精修到亚像素）。
+7. **（三轮）ICP 场景点云三项**：① `init_Scene_kdtree_cpu` 的亚像素 facet 循环
+   OpenMP 并行化（逐点独立，点云逐位一致）；② `SBM_ICP_SCENE_ROI=1` 按匹配邻域并集
+   构建（`cuda_icp` 加 offset 参数，见第四节）；③ 场景缓存判据从"数据指针相同"改为
+   **内容比对**——缓冲池复用后每帧指针不变，旧判据在视频流下会让 ICP 一直用第一帧的
+   边缘点云（真实缺陷）。全图场景构建 21ms → ROI 内约 6ms，静态重匹配走比对快路径。
+8. **（三轮）快速模式 `SBM_SKIP_FINE_LEVEL=1`**：最粗层粗搜出候选后直接返回（返回前做
+   每级 ×2+1 的层级映射），跳过全部细层响应图与 march-up，位姿由 ICP 兜底。score 语义
+   变为粗层得分（系统性略高于细层），opt-in 不改默认。case3 24ms → 15ms，case1 20ms → 8ms，
+   精修位姿与默认链路逐位一致。详见 `docs/OPTIMIZATION_REPORT.md` 三轮章节。
+9. **（四轮）`respLinearizeTxT` 节点查表化**：profiler 实测它是全流水线最热节点
+   （4 线程各 2.1~2.4ms）。8 个方向的响应值只由 spread 字节决定，构造期展开 256x8 LUT，
+   内循环 24 次掩码+三目 → 1 次查表 + 8 个 store，节点耗时减半，数值逐位一致。
+   同轮还删掉了 dx_/dy_ 每帧的 `setTo(0)`（Sobel 节点按 tile 全覆写，置零是死功）。
+   case3 默认 21~26ms → **13.4ms**，fast+ROI → **~10ms**，case1 fast+ROI → **4.8ms**。
+
 试过但**没有收益**、别再重复的方向（都实测过）：
 
 - 把 `response1x1` 与 `linearizeTxT` 合并成一个算子：那 8 张中间响应图本来就在
@@ -168,6 +226,8 @@ cmake -S . -B build -DSBM_FUSION_PROFILE=ON
   差异在噪声范围内，结论是 halo 重复计算不是瓶颈。
 - 重排 `linearizeTxT` 的循环（按行相位一次读完，输入流量降到 1/T）：读写总量不变，
   瓶颈在 1 字节散写造成的 cache line RFO，实测无改善。
-
-尚未尝试、且**会动精度**的路子：干脆跳过 level 0（定位精度从 ±4px 退到 ±8px，
-靠 ICP 追回亚像素）。
+- **`pyramid=[8]` 单层模式**（"删掉细层"式跳 L0）：整条链和粗搜全部上移到全分辨率，
+  反而比双层慢。"跳细层"必须走 `SBM_SKIP_FINE_LEVEL` 的"粗层直出"实现。
+- 把 L0 细层响应图改成"按需 16×16 窗口直算"：march-up 的窗口围绕每个特征位置读，
+  所有特征的并集就是模板包围盒——模板铺满图幅时（case3 的 1035×809）所需像素就是全图，
+  省不掉。

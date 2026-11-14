@@ -1,6 +1,6 @@
 {
   "class_id": "test",
-  "save_dir": "bench_out_c1",
+  "save_dir": "results/bench/test_c1",
   "train": {
     "image": "test/case1/train.png",
     "roi": [
