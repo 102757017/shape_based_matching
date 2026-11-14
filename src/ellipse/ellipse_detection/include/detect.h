@@ -13,10 +13,11 @@
 namespace zgh {
 
 bool lineSegmentDetection(const double *image, int row, int col,
-                          std::vector<std::shared_ptr<Lined> > &lines);
+                          std::vector<std::shared_ptr<Lined> > &lines,
+                          int num_threads = 0);
 
 bool lsdgroups(const double *image, int row, int col, double scale,
-               std::vector<std::shared_ptr<Arc> >& arcs);
+               std::vector<std::shared_ptr<Arc> >& arcs, int num_threads = 0);
 
 bool getValidInitialEllipseSet(const uint8_t *image,
                                const double *angles,

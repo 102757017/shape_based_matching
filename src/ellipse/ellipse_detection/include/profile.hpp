@@ -44,10 +44,10 @@ struct DetectStats {
   // 顶层阶段(带 dest 的)绝对时间轴: 用于确认各阶段串行无重叠
   PhaseRecord rec[16];
   int rec_count = 0;
-  // 子阶段(不累加到主字段)按名聚合: 只保留前 12 种名字
-  char sub_names[12][32];
-  double sub_ms[12] = {};
-  long long sub_n[12] = {};
+  // 子阶段(不累加到主字段)按名聚合: 只保留前 24 种名字
+  char sub_names[24][32];
+  double sub_ms[24] = {};
+  long long sub_n[24] = {};
   int sub_count = 0;
 
   long long line_count = 0;         // LSD 线段数

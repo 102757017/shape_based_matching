@@ -143,6 +143,9 @@ REM 1) 分层看：每层金字塔的响应图构建 vs 模板匹配的耗时
 cmake -S . -B build -DSBM_DEBUG_MATCH_TIME=ON
 REM 2) 再往下钻：fusion 每个算子、每个线程的耗时（输出噪声较大）
 cmake -S . -B build -DSBM_FUSION_PROFILE=ON
+REM 3) 椭圆检测路（standard）的分阶段计时（LSD/拟合/候选扫描），
+REM    会强制单线程，测完务必重配回 OFF，见 docs/ellipse_compare_report.md 第 8 节
+cmake -S . -B build -DELLIPSE_BENCH_PROFILE=ON
 ```
 
 匹配内部的观测 / 行为开关（环境变量，详见 `docs/OPTIMIZATION_REPORT.md`）：

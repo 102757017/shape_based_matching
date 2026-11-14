@@ -48,3 +48,12 @@ if(MSVC)
     target_compile_options(ellipse_detection PRIVATE /W2 /wd4244 /wd4267 /wd4018 /wd4305)
     # 原代码为 C++11 风格, 避免 MSVC 对隐式转换的过度告警干扰主构建日志
 endif()
+
+# 分阶段计时脚手架(DetectStats/ScopedPhase/SBM_SUBPHASE)都在本库 detect.cpp 内,
+# 宏必须传进库本体, 只定义给 ellipse_bench exe 的话所有累加器都被编译掉,
+# profile 输出恒为 0(此前的接线缺陷)。
+# 注意: define profile 时 resolveThreads 强制单线程, 数字仅用于定位热点,
+# 不代表多线程生产的真实耗时(见 detect.cpp 的注释)。
+if(ELLIPSE_BENCH_PROFILE)
+    target_compile_definitions(ellipse_detection PUBLIC SBM_ELLIPSE_PROFILE)
+endif()

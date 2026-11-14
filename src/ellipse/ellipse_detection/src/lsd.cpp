@@ -10,12 +10,14 @@
 #include "types.hpp"
 #include "detect.h"
 #include "unitily.h"
+#include "profile.hpp"
+#include "parallel.hpp"
 
 namespace zgh {
-  
+
 
 static bool ll_angle(const double *data, double *angles, double *mod, std::vector<Pixel> &sort_points,
-                     int nbins, int row, int col) {
+                     int nbins, int row, int col, int num_threads) {
   double max_grad = 0.0;
   for (int idx = 0; idx < row; ++idx) {
     angles[idx * col + col - 1] = ANGLE_NOT_DEF;
@@ -23,38 +25,69 @@ static bool ll_angle(const double *data, double *angles, double *mod, std::vecto
   for (int idy = 0; idy < col; ++idy) {
     angles[(row - 1) * col + idy] = ANGLE_NOT_DEF;
   }
-  
-  for (int idy = 0; idy < col - 1; ++idy) {
-    for (int idx = 0; idx < row - 1; ++idx) {
-      int adr = idx * col + idy;
-      /*
-       * Norm 2 computation using 2X2 pixel window:
-       *   A B
-       *   C D
-       * and
-       *   com1 = D - A,  com2 = B - C.
-       * Then
-       *   gx = B + D - (A + C)   horizontal difference
-       *   gy = C + D - (A + B)   vertical difference
-       * com1 and com2 are just to avoid 2 additions
-       */
-      double com1, com2;
-      com1 = data[adr + col + 1] - data[adr];
-      com2 = data[adr + 1] - data[adr + col];
-      double dx = com1 + com2, dy = com1 - com2;
-      double norm = sqrt(1.0 * (dx * dx + dy * dy) / 4.0);
-      mod[adr] = norm;
-      if (norm <= GRAD_THRESHOLD) {
-        angles[adr] = ANGLE_NOT_DEF;
-      } else {
-        angles[adr] = atan2(dx, -dy);
-        sort_points.push_back(Pixel(idx, idy));
-        if (norm > max_grad) {
-          max_grad = norm;
+
+  // 梯度主循环按"列块"并行。位等价的关键: 原串行 push 序是 idy 外层 / idx 内层,
+  // 每个线程处理一段连续 idy 且内层仍按 idx 升序, 其产出就是原序列在该列段的
+  // 子序列, 按列段顺序拼接即与串行逐位一致; max_grad 用 max 合并(精确, 无浮点重排)。
+  // mod/angles 每个 adr 只被一个线程写, 块间无共享写。
+  const int work_cols = col > 0 ? col - 1 : 0;
+  int nchunk = ThreadPool::resolveThreads(num_threads);
+  if (nchunk > work_cols) {
+    nchunk = work_cols > 0 ? work_cols : 1;
+  }
+  if (nchunk < 1) {
+    nchunk = 1;
+  }
+  std::vector<std::vector<Pixel> > chunk_points(nchunk);
+  std::vector<double> chunk_max(nchunk, 0.0);
+  ThreadPool::instance().parallelFor(
+      nchunk, [&](int c) {
+    const int idy_begin = (int)((long long)work_cols * c / nchunk);
+    const int idy_end = (int)((long long)work_cols * (c + 1) / nchunk);
+    auto &local = chunk_points[c];
+    double local_max = 0.0;
+    for (int idy = idy_begin; idy < idy_end; ++idy) {
+      for (int idx = 0; idx < row - 1; ++idx) {
+        int adr = idx * col + idy;
+        /*
+         * Norm 2 computation using 2X2 pixel window:
+         *   A B
+         *   C D
+         * and
+         *   com1 = D - A,  com2 = B - C.
+         * Then
+         *   gx = B + D - (A + C)   horizontal difference
+         *   gy = C + D - (A + B)   vertical difference
+         * com1 and com2 are just to avoid 2 additions
+         */
+        double com1, com2;
+        com1 = data[adr + col + 1] - data[adr];
+        com2 = data[adr + 1] - data[adr + col];
+        double dx = com1 + com2, dy = com1 - com2;
+        double norm = sqrt(1.0 * (dx * dx + dy * dy) / 4.0);
+        mod[adr] = norm;
+        if (norm <= GRAD_THRESHOLD) {
+          angles[adr] = ANGLE_NOT_DEF;
+        } else {
+          angles[adr] = atan2(dx, -dy);
+          local.push_back(Pixel(idx, idy));
+          if (norm > local_max) {
+            local_max = norm;
+          }
         }
       }
     }
+    chunk_max[c] = local_max;
+  }, num_threads);
+
+  // 按列段顺序拼接 + 合并 max_grad(均为精确操作, 与串行结果逐位一致)
+  for (int c = 0; c < nchunk; ++c) {
+    sort_points.insert(sort_points.end(), chunk_points[c].begin(), chunk_points[c].end());
+    if (chunk_max[c] > max_grad) {
+      max_grad = chunk_max[c];
+    }
   }
+  std::vector<std::vector<Pixel> >().swap(chunk_points);
 
   std::vector<int> bucket_ranks(nbins, 0);
   for (auto &pix : sort_points) {
@@ -101,21 +134,22 @@ static bool isaligned(double angle, double line_angle, double prec) {
   return line_angle <= prec;
 }
 
-static std::shared_ptr<Lined> regionGrow(Pixel sp, const double *angles, bool *used,
-                                         double prec, int row, int col) {
-  if (!inRect(row, col, sp.x, sp.y)) {
-    return nullptr;
-  }
-  std::shared_ptr<Lined> line = std::make_shared<Lined>();
-  line->addpixel(sp);
+// 区域生长核心: 与原 regionGrow 的 BFS 完全一致(同样的邻域访问顺序、同样的
+// line_angle 增量更新), 只是把接受像素写进调用方复用的 regs —— 种子循环里
+// 绝大多数种子只长出 1~2 个像素就被 min_reg_size 丢弃, 原来每个种子一次
+// make_shared<Lined> + vector 增长/析构的堆开销远大于生长本身。
+// 前置条件: sp 已在图内且 angles[sp] 有效(调用方保证)。
+static void growRegion(Pixel sp, const double *angles, bool *used, double prec,
+                       int row, int col, std::vector<Pixel> &regs, Pointd &dir_out) {
+  regs.clear();
+  regs.push_back(sp);
   int addr = sp.x * col + sp.y;
   double line_angle = angles[addr];
   used[addr] = USED;
   double sumdx = sin(line_angle);
   double sumdy = cos(line_angle);
 
-  // bfs search
-  auto &regs = line->getregs();
+  // bfs search(与原版相同的下标推进方式, regs 扩容不影响遍历正确性)
   for (int i = 0; i < (int)regs.size(); ++i) {
     for (int dy = -1; dy <= 1; ++dy) {
       for (int dx = -1; dx <= 1; ++dx) {
@@ -125,7 +159,7 @@ static std::shared_ptr<Lined> regionGrow(Pixel sp, const double *angles, bool *u
         if (inRect(row, col, x, y) && used[addr] == NOTUSED &&
             isaligned(angles[addr], line_angle, prec)) {
           used[addr] = USED;
-          line->addpixel(Pixel(x, y));
+          regs.push_back(Pixel(x, y));
           sumdx += sin(angles[addr]);
           sumdy += cos(angles[addr]);
           line_angle = atan2(sumdx, sumdy);
@@ -133,7 +167,22 @@ static std::shared_ptr<Lined> regionGrow(Pixel sp, const double *angles, bool *u
       }
     }
   }
-  line->dir = Pointd(sin(line_angle), cos(line_angle));
+  dir_out = Pointd(sin(line_angle), cos(line_angle));
+}
+
+// 薄包装(供 refine 使用, 调用量 ~每条线一次, 分配开销可忽略):
+// 返回值语义与原 regionGrow 完全一致, 含入界检查。
+static std::shared_ptr<Lined> regionGrow(Pixel sp, const double *angles, bool *used,
+                                         double prec, int row, int col) {
+  if (!inRect(row, col, sp.x, sp.y)) {
+    return nullptr;
+  }
+  std::vector<Pixel> regs;
+  Pointd dir;
+  growRegion(sp, angles, used, prec, row, col, regs, dir);
+  std::shared_ptr<Lined> line = std::make_shared<Lined>();
+  line->setregs(std::move(regs));
+  line->dir = dir;
   return line;
 }
 
@@ -479,49 +528,119 @@ static double rect_improve(std::shared_ptr<Lined> &line, const double *angles, d
   return log_nfa;
 }
 
-bool lineSegmentDetection(const double *image, int row, int col, std::vector<std::shared_ptr<Lined> > &lines) {
+bool lineSegmentDetection(const double *image, int row, int col, std::vector<std::shared_ptr<Lined> > &lines,
+                          int num_threads) {
   int nbins = 1024;
   double logNT = 5.0 * (log10((double)row) + log10((double)col)) / 2.0 + log10(11.0);
   double min_reg_size = (int)(-logNT / log10(ANGLE_TH / 180.0)); // 每个矩形区域内 align point 最小数量
-  
+  // min_reg_size 在任意图幅下都远大于 1(2x2 图也有 ~2), 孤立种子快筛依赖这一点:
+  // 无候选邻域的种子区域恒为 1 像素, 必然过不了 min_reg_size 门槛。
+
   double *angles = new double[row * col];
   double *mod = new double[row * col];
   bool *used = new bool[row * col];
   int8_t *pol = new int8_t[row * col];
   std::vector<Pixel> sort_points;
 
-  ll_angle(image, angles, mod, sort_points, nbins, row, col);
+  // 以下子阶段均为低频打点(每阶段/每线段一次), profile 模式下开销可忽略;
+  // 种子循环内部禁止逐像素/逐种子打点(7 万+ 次的 now() 开销会淹没真实热点)。
+  {
+    SBM_SUBPHASE(_ph_ll, "lsd_ll_angle");
+    ll_angle(image, angles, mod, sort_points, nbins, row, col, num_threads);
+  }
   memset(used, NOTUSED, sizeof(bool) * row * col);
   memset(pol, 0, sizeof(int8_t) * row * col);
 
-  for (auto &pix : sort_points) {
-    int addr = pix.x * col + pix.y;
-    if (used[addr] == NOTUSED && !equal(angles[addr], ANGLE_NOT_DEF)) {
-      std::shared_ptr<Lined> line = regionGrow(pix, angles, used, angle2rad(ANGLE_TH), row, col);
+  const double prec0 = angle2rad(ANGLE_TH);
+  // 生长结果先落在复用的 scratch 里, 仅当区域 >= min_reg_size 才升级成堆上的
+  // Lined —— 原实现每个种子一次 make_shared<Lined>, 900x600 实测 ~7.7 万种子,
+  // 其中绝大多数只长 1~2 像素就被丢弃, 堆分配开销远大于生长本身。
+  std::vector<Pixel> scratch_regs;
+  Pointd scratch_dir;
+#if defined(SBM_ELLIPSE_PROFILE)
+  // profile 计数器引用只取一次(unordered_map 节点地址稳定), 循环内零查找
+  long long &ctr_seeds = sbmCounter("lsd_seeds");
+  long long &ctr_isolated = sbmCounter("lsd_isolated");
+  long long &ctr_grown_px = sbmCounter("lsd_grown_px");
+#endif
 
-      if (!line || line->getregs().size() < min_reg_size) {
-        continue;
-      }
-      region2rect(line, mod, col);
-      
-      if (!isArcSegment(line, angles, pol, col)) {
-        continue;
-      }
+  {
+    SBM_SUBPHASE(_ph_loop, "lsd_seed_loop");
+    for (auto &pix : sort_points) {
+      int addr = pix.x * col + pix.y;
+      if (used[addr] == NOTUSED && !equal(angles[addr], ANGLE_NOT_DEF)) {
+#if defined(SBM_ELLIPSE_PROFILE)
+        ++ctr_seeds;
+#endif
+        // 孤立种子快筛(位等价): 8 邻域(排除自身)没有任何"未用且对齐"的像素时,
+        // BFS 第一轮必然一无所获 -> 区域恒为 1 像素, 原实现的净副作用只有
+        // used[种子]=USED, 随后按 min_reg_size 丢弃。这里直接置 used 跳过,
+        // 语义逐位一致。(0,0) 必须排除 —— 种子与自身永远对齐, 不排除则快筛失效。
+        bool has_candidate = false;
+        for (int dy = -1; dy <= 1 && !has_candidate; ++dy) {
+          for (int dx = -1; dx <= 1; ++dx) {
+            if (dx == 0 && dy == 0) {
+              continue;
+            }
+            int x = pix.x + dx;
+            int y = pix.y + dy;
+            int naddr = x * col + y;
+            if (inRect(row, col, x, y) && used[naddr] == NOTUSED &&
+                isaligned(angles[naddr], angles[addr], prec0)) {
+              has_candidate = true;
+              break;
+            }
+          }
+        }
+        if (!has_candidate) {
+          used[addr] = USED;
+#if defined(SBM_ELLIPSE_PROFILE)
+          ++ctr_isolated;
+#endif
+          continue;
+        }
 
-      // 提纯，通过重新生长区域来达到期望的密度阈值
-      if (!refine(line, angles, mod, used, angle2rad(ANGLE_TH), 0.7, row, col)) {
-        continue;
-      }
-      
-      double log_eps = 0.0;
-      double log_nfa = rect_improve(line, angles, logNT, log_eps, row, col);
-      if (log_nfa <= log_eps) {
-        continue;
-      }
+        // 种子来自 ll_angle(0<=idx<row-1, 0<=idy<col-1), 必在图内, 无需入界检查
+        growRegion(pix, angles, used, prec0, row, col, scratch_regs, scratch_dir);
+#if defined(SBM_ELLIPSE_PROFILE)
+        ctr_grown_px += (long long)scratch_regs.size();
+#endif
 
-      line->sp += Pointd(0.5, 0.5);
-      line->ep += Pointd(0.5, 0.5);
-      lines.push_back(std::move(line));
+        if ((int)scratch_regs.size() < min_reg_size) {
+          continue;
+        }
+        std::shared_ptr<Lined> line = std::make_shared<Lined>();
+        line->setregs(std::move(scratch_regs));
+        line->dir = scratch_dir;
+        region2rect(line, mod, col);
+
+        if (!isArcSegment(line, angles, pol, col)) {
+          continue;
+        }
+
+        // 提纯，通过重新生长区域来达到期望的密度阈值
+        bool refined = false;
+        {
+          SBM_SUBPHASE(_ph_ref, "lsd_refine");
+          refined = refine(line, angles, mod, used, prec0, 0.7, row, col);
+        }
+        if (!refined) {
+          continue;
+        }
+
+        double log_eps = 0.0;
+        {
+          SBM_SUBPHASE(_ph_nfa, "lsd_rect_improve");
+          double log_nfa = rect_improve(line, angles, logNT, log_eps, row, col);
+          if (log_nfa <= log_eps) {
+            continue;
+          }
+        }
+
+        line->sp += Pointd(0.5, 0.5);
+        line->ep += Pointd(0.5, 0.5);
+        lines.push_back(std::move(line));
+      }
     }
   }
   delete [] angles;

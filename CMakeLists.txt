@@ -229,7 +229,11 @@ option(USE_ELLIPSE_DETECTION "Build ellipse_detection library and demo" ON)
 option(USE_AAMED "Build AAMED ellipse detection library and demo" ON)
 option(USE_C_ABI "Build shape_based_matching_c.dll for C# / other languages" ON)
 option(ELLIPSE_COMPARE "Build ellipse_compare (standard vs AAMED)" ON)
-option(ELLIPSE_BENCH_PROFILE "Enable per-phase timing in ellipse_bench" ON)
+# 分阶段计时会把 SBM_ELLIPSE_PROFILE 传进 ellipse_detection 库本体(计时器都在库里),
+# 而该宏会让 resolveThreads 强制单线程 —— 因此必须默认 OFF, 否则全新配置的机器会
+# 编出单线程的生产 DLL。要剖析时显式 -DELLIPSE_BENCH_PROFILE=ON(与
+# SBM_DEBUG_MATCH_TIME / SBM_FUSION_PROFILE 同为 opt-in)。
+option(ELLIPSE_BENCH_PROFILE "Enable per-phase timing in ellipse_detection lib and ellipse_bench" OFF)
 option(USE_AAMED_CHECK "Build AAMED output-convention self-check (off by default)" OFF)
 option(SBM_COPY_OPENCV_DEBUG_DLL "同时拷贝 OpenCV 调试版运行时(opencv_world4130d.dll)" OFF)
 set(SBM_OPENCV_RUNTIME_EXCLUDE "ffmpeg" CACHE STRING

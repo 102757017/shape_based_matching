@@ -48,9 +48,21 @@ DetectStats& detectStats() {
   return g_stats;
 }
 
+#if defined(SBM_ELLIPSE_PROFILE)
+namespace {
+// 计数器表唯一实例: 此前 sbmCounter 与 resetSbmCounters 各自持有独立的
+// function-local static map, reset 清的是自己的空表, 计数器跨 detectEllipse
+// 调用无限累加(表现为种子数 = 单帧值 x 运行轮数)。
+std::unordered_map<const char*, long long>& counterMap() {
+  static std::unordered_map<const char*, long long> ctr;
+  return ctr;
+}
+}  // namespace
+#endif
+
 long long& sbmCounter(const char* key) {
 #if defined(SBM_ELLIPSE_PROFILE)
-  static std::unordered_map<const char*, long long> ctr;
+  auto &ctr = counterMap();
   auto it = ctr.find(key);
   if (it == ctr.end()) {
     it = ctr.emplace(key, 0LL).first;
@@ -64,8 +76,7 @@ long long& sbmCounter(const char* key) {
 
 void resetSbmCounters() {
 #if defined(SBM_ELLIPSE_PROFILE)
-  static std::unordered_map<const char*, long long> ctr;
-  for (auto &kv : ctr) {
+  for (auto &kv : counterMap()) {
     kv.second = 0;
   }
 #endif
@@ -81,9 +92,12 @@ inline double ms_since(std::chrono::steady_clock::time_point t) {
 
 // 顶层阶段(dest != null): 记绝对时间轴 + 累加到 dest
 // 子阶段(dest == null):  按名聚合耗时与次数, 不进时间轴
+// 注意: rec_id_/sub_id_ 必须在成员初始化列表里置 -1 —— 顶层阶段(dest!=null)不走
+// sub 分支, 子阶段不走 rec 分支, 若只在一处初始化, 另一分支的成员就是栈上垃圾值,
+// 析构时 `if (sub_id_ >= 0)` 会把顶层耗时写进随机子阶段槽(此前 profile 输出里
+// fit(arc_single) 虚高到 110ms 且 n=5 就是 5 个顶层阶段全灌进了槽 0)。
 ScopedPhase::ScopedPhase(const char* name, double* dest)
-    : dest_(dest), t0_(std::chrono::steady_clock::now()) {
-  rec_id_ = -1;
+    : dest_(dest), t0_(std::chrono::steady_clock::now()), rec_id_(-1), sub_id_(-1) {
   if (dest_) {
     if (g_stats.rec_count < (int)(sizeof(g_stats.rec) / sizeof(g_stats.rec[0]))) {
       rec_id_ = g_stats.rec_count++;
@@ -93,10 +107,11 @@ ScopedPhase::ScopedPhase(const char* name, double* dest)
     }
   } else {
     sub_id_ = -1;
+    const int sub_cap = (int)(sizeof(g_stats.sub_names) / sizeof(g_stats.sub_names[0]));
     for (int i = 0; i < g_stats.sub_count; ++i) {
       if (std::strcmp(g_stats.sub_names[i], name) == 0) { sub_id_ = i; break; }
     }
-    if (sub_id_ < 0 && g_stats.sub_count < 12) {
+    if (sub_id_ < 0 && g_stats.sub_count < sub_cap) {
       sub_id_ = g_stats.sub_count++;
       std::strncpy(g_stats.sub_names[sub_id_], name, 31);
       g_stats.sub_names[sub_id_][31] = '\0';
@@ -136,7 +151,9 @@ void printDetectStats(const DetectStats& s) {
 
 #if defined(SBM_ELLIPSE_PROFILE)
   {
-    const char* keys[] = {"distFast", "push_outer", "push_endcap", "calcYAxis", "stack_push"};
+    const char* keys[] = {"distFast", "push_outer", "push_endcap", "calcYAxis", "stack_push",
+                          "lsd_seeds", "lsd_isolated", "lsd_grown_px",
+                          "distFast_n", "doinc_n"};
     for (const char* k : keys) {
       std::printf("    ctr:%-16s %lld\n", k, sbmCounter(k));
     }
@@ -179,7 +196,8 @@ void printDetectStats(const DetectStats& s) {
       s.inlier_count, s.iter_pixels);
 }
 
-bool lsdgroups(const double *image, int row, int col, double scale, std::vector<std::shared_ptr<Arc> >& arcs) {
+bool lsdgroups(const double *image, int row, int col, double scale, std::vector<std::shared_ptr<Arc> >& arcs,
+               int num_threads) {
 #if defined(SBM_ELLIPSE_PROFILE)
   auto t_lsd0 = std::chrono::steady_clock::now();
   auto ms_since = [](const std::chrono::steady_clock::time_point &t) {
@@ -188,7 +206,7 @@ bool lsdgroups(const double *image, int row, int col, double scale, std::vector<
   };
 #endif
   std::vector<std::shared_ptr<Lined> > lines;
-  lineSegmentDetection(image, row, col, lines);
+  lineSegmentDetection(image, row, col, lines, num_threads);
 #if defined(SBM_ELLIPSE_PROFILE)
   g_stats.lsd_ms += ms_since(t_lsd0);
   g_stats.line_count = (long long)lines.size();
@@ -364,7 +382,9 @@ bool getValidInitialEllipseSet(const uint8_t *image,
   std::vector<std::shared_ptr<Arc> > arcs;
 
   ScopedPhase _ph_init("initial_ellipses", &g_stats.initial_ellipses_ms);
-  lsdgroups(scale_data, scale_row, scale_col, scale, arcs);
+  // profile 模式下 resolveThreads 强制单线程, LSD 内部的并行区随之关闭,
+  // 保证分阶段计时不受线程间调度差异干扰。
+  lsdgroups(scale_data, scale_row, scale_col, scale, arcs, resolveThreads(num_threads));
   delete [] scale_data;
 
   int groupsNum = (int)arcs.size();
@@ -1011,8 +1031,9 @@ bool detectEllipse(const uint8_t *image, int row, int col,
 #endif
     for (EllipseIter iter(ell, distance_tolerance); !iter.isEnd(); ++iter) {
 #if defined(SBM_ELLIPSE_PROFILE)
+      // 原来这里还有逐像素 SBM_SUBPHASE("iter_body"), 测量开销盖过被测对象;
+      // 像素数已由 iter_pixels 计数覆盖, 耗时由外层 ell_iter_scan 承担。
       ++g_stats.iter_pixels;
-      SBM_SUBPHASE(_ps_body, "iter_body");
 #endif
       if (inRect(row, col, iter.np.x, iter.np.y)) {
         int addr = iter.np.x * col + iter.np.y;

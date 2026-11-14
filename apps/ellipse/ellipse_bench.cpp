@@ -196,9 +196,13 @@ int main(int argc, char** argv) {
 
     const double med = median_of(times);
     double sum = 0;
-    for (double t : times) sum += t;
+    double tmin = times.front();
+    for (double t : times) {
+      sum += t;
+      if (t < tmin) tmin = t;
+    }
     std::printf("image %dx%d: median %.2f ms, mean %.2f ms, min %.2f ms, n=%zu\n",
-                gray.cols, gray.rows, med, sum / times.size(), times.front(), times.size());
+                gray.cols, gray.rows, med, sum / times.size(), tmin, times.size());
     zgh::printDetectStats(zgh::detectStats());
     return 0;
 }

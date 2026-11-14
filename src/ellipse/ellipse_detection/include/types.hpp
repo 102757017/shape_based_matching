@@ -700,7 +700,10 @@ inline void Ellipse::refreshFast() {
 
 inline double Ellipse::distFast(double px, double py) const {
 #if defined(SBM_ELLIPSE_PROFILE)
-  SBM_SUBPHASE(_ps_dist, "distFast_body");
+  // 逐调用打点曾是 ScopedPhase(每次 2 次 now() + 按名查找), 在候选扫描的
+  // 内层循环里测量开销反而盖过被测对象; 改为纯计数器, 耗时由外层
+  // ell_iter_scan 子阶段覆盖。
+  sbmCounter("distFast_n") += 1;
 #endif
   if (fg_dirty) {
     const_cast<Ellipse*>(this)->refreshFast();
@@ -962,7 +965,7 @@ inline EllipseIter EllipseIter::operator ++ (int) {
 
 inline void EllipseIter::doinc() {
 #if defined(SBM_ELLIPSE_PROFILE)
-  SBM_SUBPHASE(_ps_doinc, "doinc");
+  sbmCounter("doinc_n") += 1;  // 逐调用计数(原 ScopedPhase 开销大于被测对象, 见 distFast_n 注)
 #endif
   if (points.empty()) {
     if (dir == 1) {
@@ -993,7 +996,7 @@ inline void EllipseIter::doinc() {
 
 inline void EllipseIter::calcYAxis(int x) {
 #if defined(SBM_ELLIPSE_PROFILE)
-  SBM_SUBPHASE(_ps_calcYAxis, "calcYAxis_body");
+  // 计数见下方 calcYAxis 计数器(原 ScopedPhase 开销大于被测对象, 见 distFast_n 注)
 #endif
   double A = c;
   double B = (b * x + e);
