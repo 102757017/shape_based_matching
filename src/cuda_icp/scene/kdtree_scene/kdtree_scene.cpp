@@ -2,7 +2,8 @@
 #include <numeric>
 
 void Scene_kdtree::init_Scene_kdtree_cpu(cv::Mat dx_, cv::Mat dy_, KDTree_cpu& kdtree,
-                                    float max_dist_diff, float low_thresh, float high_thresh)
+                                    float max_dist_diff, float low_thresh, float high_thresh,
+                                    float offset_x, float offset_y)
 {
     assert(dx_.rows == dy_.rows && dx_.cols == dy_.cols);
     int width = dx_.cols;
@@ -23,46 +24,59 @@ void Scene_kdtree::init_Scene_kdtree_cpu(cv::Mat dx_, cv::Mat dy_, KDTree_cpu& k
     cv::Mat edge;
     cv::Canny(dx, dy, edge, low_thresh, high_thresh);
 
+    // 优化: 先收集边缘像素, 再对亚像素 facet 模型做 OpenMP 并行。
+    // 逐点计算相互独立(只读 dx/dy), 按索引写入保持与串行版本相同的行主序,
+    // 点云逐位一致。这一段原来是场景构建的大头(每边缘点 ~1us, X 光图上万点)。
     kdtree.normal_buffer.clear();
     kdtree.pcd_buffer.clear();
+    std::vector<cv::Point> edge_pts;
     for(int r=0; r<height; r++){
+        const uchar* edge_row = edge.ptr<uchar>(r);
         for(int c=0; c<width; c++){
-            if(edge.at<uchar>(r, c) > 0){  // get normals & pcds at edge only
-
-                int w = dx.cols;
-                int h = dx.rows;
-                cv::Point icontour = {c, r};
-
-                std::vector<double> magNeighbour(9);
-                songyuncen_subpixel::getMagNeighbourhood(dx, dy, icontour, w, h, magNeighbour);
-                std::vector<double> a(9);
-                songyuncen_subpixel::get2ndFacetModelIn3x3(magNeighbour, a);
-
-                // Hessian eigen vector
-                double eigvec[2][2], eigval[2];
-                songyuncen_subpixel::eigenvals(a, eigval, eigvec);
-                double t = 0.0;
-                double ny = eigvec[0][0];
-                double nx = eigvec[0][1];
-                if (eigval[0] < 0.0)
-                {
-                    double rx = a[1], ry = a[2], rxy = a[4], rxx = a[3] * 2.0, ryy = a[5] * 2.0;
-                    t = -(rx * nx + ry * ny) / (rxx * nx * nx + 2.0 * rxy * nx * ny + ryy * ny * ny);
-                }
-                double px = nx * t;
-                double py = ny * t;
-                float x = (float)icontour.x;
-                float y = (float)icontour.y;
-                if (fabs(px) <= 0.5 && fabs(py) <= 0.5)
-                {
-                    x += (float)px;
-                    y += (float)py;
-                }
-
-                kdtree.normal_buffer.push_back({float(nx), float(-ny)});
-                kdtree.pcd_buffer.push_back({x, y});
-            }
+            if(edge_row[c] > 0)  // get normals & pcds at edge only
+                edge_pts.push_back({c, r});
         }
+    }
+    const int num_pts = static_cast<int>(edge_pts.size());
+    kdtree.normal_buffer.resize(num_pts);
+    kdtree.pcd_buffer.resize(num_pts);
+    const int w = dx.cols;
+    const int h = dx.rows;
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for(int i=0; i<num_pts; i++){
+        cv::Point icontour = edge_pts[i];
+
+        std::vector<double> magNeighbour(9);
+        songyuncen_subpixel::getMagNeighbourhood(dx, dy, icontour, w, h, magNeighbour);
+        std::vector<double> a(9);
+        songyuncen_subpixel::get2ndFacetModelIn3x3(magNeighbour, a);
+
+        // Hessian eigen vector
+        double eigvec[2][2], eigval[2];
+        songyuncen_subpixel::eigenvals(a, eigval, eigvec);
+        double t = 0.0;
+        double ny = eigvec[0][0];
+        double nx = eigvec[0][1];
+        if (eigval[0] < 0.0)
+        {
+            double rx = a[1], ry = a[2], rxy = a[4], rxx = a[3] * 2.0, ryy = a[5] * 2.0;
+            t = -(rx * nx + ry * ny) / (rxx * nx * nx + 2.0 * rxy * nx * ny + ryy * ny * ny);
+        }
+        double px = nx * t;
+        double py = ny * t;
+        float x = (float)icontour.x;
+        float y = (float)icontour.y;
+        if (fabs(px) <= 0.5 && fabs(py) <= 0.5)
+        {
+            x += (float)px;
+            y += (float)py;
+        }
+
+        kdtree.normal_buffer[i] = {float(nx), float(-ny)};
+        // ROI 视图时把点平移回全图坐标系, 保证 ICP 结果直接可用
+        kdtree.pcd_buffer[i] = {x + offset_x, y + offset_y};
     }
     kdtree.build_tree();
 

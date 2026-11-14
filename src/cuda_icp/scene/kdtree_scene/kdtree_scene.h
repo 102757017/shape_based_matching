@@ -59,8 +59,11 @@ struct Scene_kdtree{
     Node_kdtree* node_ptr;
     // buffer provided by user, this class only holds pointers,
     // becuase we will pass them to device.
+    // offset_x/offset_y: dx/dy 只是一幅大图的 ROI 视图时, 把点云坐标平移回全图坐标系
+    // (局部修改, 见 docs/agents/build.md 第四节; 默认 0 = 原行为不变)
     void init_Scene_kdtree_cpu(cv::Mat dx, cv::Mat dy, KDTree_cpu& kdtree, float max_dist_diff = 4.0f,
-                             float low_thresh = 30, float high_thresh = 60);
+                             float low_thresh = 30, float high_thresh = 60,
+                             float offset_x = 0.0f, float offset_y = 0.0f);
 
 #ifdef CUDA_ON
     void init_Scene_kdtree_cuda(cv::Mat dx, cv::Mat dy, KDTree_cuda& kdtree, float max_dist_diff = 4.0f,

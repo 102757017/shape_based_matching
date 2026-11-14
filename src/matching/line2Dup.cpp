@@ -4,6 +4,8 @@
 #include <iostream>
 #include <thread>
 #include <cstdlib>
+#include <cstring>
+#include <chrono>
 #include "fusion.h"
 
 using namespace std;
@@ -1121,11 +1123,52 @@ static bool roi_response_map_enabled(){
     static const bool v = env_flag("SBM_ROI_RESPONSE_MAP", true);
     return v;
 }
+
+// 读取字符串环境变量; 找不到返回 false。MSVC 的 std::getenv 触发 C4996, 走 _dupenv_s。
+static bool env_str(const char* name, std::string& out){
+#ifdef _MSC_VER
+    char* env = nullptr;
+    size_t len = 0;
+    if(_dupenv_s(&env, &len, name) != 0 || env == nullptr) return false;
+    out.assign(env);
+    std::free(env);
+    return true;
+#else
+    const char* env = std::getenv(name);
+    if(!env) return false;
+    out.assign(env);
+    return true;
+#endif
+}
 // SBM_ROI_VERBOSE=1 打印每层实际参与计算的 tile 比例, 便于判断收益。
 static bool roi_verbose(){
     static const bool v = env_flag("SBM_ROI_VERBOSE", false);
     return v;
 }
+
+// SBM_SKIP_FINE_LEVEL=1 快速模式: 最粗层粗搜出候选后直接返回, 跳过细层(L0)响应图
+// 构建与 march-up 精化, 定位精度退到粗层格点(±T/2), 由 ICP 精修兜底。
+// 适用于"模板占满图幅、细层响应图按 tile 裁剪无收益"的场景(case3 实测 -50%),
+// 或对速度敏感、允许 ICP 兜底精度的流水线。
+// 注意 score 语义变化: 返回的是最粗层得分(系统性略高于细层, 例: case3 同一位姿
+// 粗层 99.2 / 细层 96.5), 用户阈值直接作用在粗层得分上。
+static bool skip_fine_level_enabled(){
+    static const bool v = env_flag("SBM_SKIP_FINE_LEVEL", false);
+    return v;
+}
+
+// SBM_ICP_SCENE_ROI=1: ICP 场景边缘点云只按"本帧各匹配结果邻域的并集"构建,
+// KD-tree 随之变小。匹配结果只会查询自身邻域内的场景点(max_dist_diff=4px),
+// 邻域并集外扩 ICP_SCENE_ROI_MARGIN 后结果不变(默认关, 保证与全图点云逐位一致)。
+static bool icp_scene_roi_enabled(){
+    static const bool v = env_flag("SBM_ICP_SCENE_ROI", false);
+    return v;
+}
+
+// ICP 场景 ROI 时每个匹配结果包围盒的外扩像素数。
+// 覆盖: 粗层直出模式的格点残余偏差(<=T/2=4px) + ICP 迭代累计位移 + 亚像素 facet
+// 模型的邻域读取, 取 32px 是 max_dist_diff(4px) 的 8 倍, 足够安全。
+static constexpr int ICP_SCENE_ROI_MARGIN = 32;
 
 /****************************************************************************************\
 *                        候选区域驱动的局部响应图 (ROI response map)                                               *
@@ -1133,9 +1176,12 @@ static bool roi_verbose(){
 
 // fusion 链的前缀: 灰度 -> 两次高斯(顺带产出下一层输入图) -> 两个 Sobel。
 // 这一段必须对整幅图跑: 下一层的 pyrdown 输入, 以及 ICP 精修用的全图 dx_/dy_ 都在这里产生。
+// with_sobel=false 时只搭到"两次高斯+pyrdown"为止(细层响应图不需要 Sobel,
+// 且 ICP 也不需要 dx_/dy_ 时的快速模式路径)。
 static void appendPrefixNodes(simple_fusion::ProcessManager& manager,
                               const Mat& src, const Mat& pyrdown_src, bool need_pyr,
-                              bool produce_dxy, const Mat& dx, const Mat& dy)
+                              bool produce_dxy, const Mat& dx, const Mat& dy,
+                              bool with_sobel = true)
 {
     std::vector<std::shared_ptr<simple_fusion::FilterNode>>& nodes = manager.get_nodes();
     if(src.channels() == 3)
@@ -1143,6 +1189,8 @@ static void appendPrefixNodes(simple_fusion::ProcessManager& manager,
     nodes.push_back(std::make_shared<simple_fusion::Gauss1x5Node_8U_32S_4bit_larger>());
     nodes.push_back(std::make_shared<simple_fusion::Gauss5x1withPyrdownNode_32S_16S_4bit_smaller>(
                         pyrdown_src, need_pyr));
+    if(!with_sobel)
+        return;
     nodes.push_back(std::make_shared<simple_fusion::Sobel1x3SxxSyxNode_16S_16S>());
     if(produce_dxy)
         nodes.push_back(std::make_shared<simple_fusion::Sobel3x1SxySyyNodeWithDxy_16S_16S>(dx, dy));
@@ -1239,10 +1287,22 @@ static void appendCandidateRegions(const std::vector<Match>& candidates,
     }
 }
 
+// Used to filter out weak matches
+// (从 matchRect 之后前移到此处: match() 的快速模式分支在定义点之前就要用它)
+struct MatchPredicate
+{
+    MatchPredicate(float _threshold) : threshold(_threshold) {}
+    bool operator()(const Match &m) { return m.similarity < threshold; }
+    float threshold;
+};
+
 std::vector<Match> Detector::match(Mat source, float threshold, const std::vector<string> &class_ids, const Mat mask)
 {
     dx_ = cv::Mat();
     dy_ = cv::Mat();
+    // 新的一帧开始, 上一帧的"ICP 场景 ROI 待建"标记随之作废
+    // (match(img, MatchParams) 会在精修前按本帧结果重新计算)
+    icp_scene_roi_pending_valid_ = false;
 
 #ifdef DEBUG_MATCH_TIME
     Timer timer;
@@ -1268,6 +1328,10 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
 
     const int32_t mag_thresh_l2 = int32_t(res_map_mag_thresh*res_map_mag_thresh);
     const int levels = pyramid_levels;
+
+    // 快速模式(SBM_SKIP_FINE_LEVEL=1): 细层响应图与 march-up 全部跳过,
+    // 粗层候选经阈值过滤后直接作为结果返回(位姿由上层 ICP 兜底精修)。
+    const bool skip_fine = skip_fine_level_enabled() && levels > 1;
 
     // 每层前缀的输出(两张 Sobel 图)与下采样图。前缀对整幅图只算一次,
     // 之后各层后缀都从这些缓存图里取 tile; 由于缓存里每个像素都是完整的
@@ -1314,8 +1378,8 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
         if(produce_dxy){
             dxy_pool_[0].create(src_at[cur_l].size(), CV_16S);
             dxy_pool_[1].create(src_at[cur_l].size(), CV_16S);
-            dxy_pool_[0].setTo(0);
-            dxy_pool_[1].setTo(0);
+            // 无需置零: Sobel3x1WithDxy 节点按 tile 全覆写 dx_/dy_(tile 并集=整幅图),
+            // 旧代码的 setTo(0) 是每帧 ~1ms 的死功。
             dx_ = dxy_pool_[0];
             dy_ = dxy_pool_[1];
         }
@@ -1326,8 +1390,11 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
 
         simple_fusion::ProcessManager manager(fusion_buffers, tileRows, tileCols);
         manager.set_num_threads(num_threads_);
+        // 快速模式下细层不需要 Sobel(响应图不建, ICP 不用梯度时可整段省掉);
+        // 最粗层的 Sobel 是后缀链的输入, 必须保留。
+        const bool drop_sobels = skip_fine && !is_coarsest && !produce_dxy;
         appendPrefixNodes(manager, src_at[cur_l], pyrdown_at[cur_l], need_pyr,
-                          produce_dxy, dx_, dy_);
+                          produce_dxy, dx_, dy_, !drop_sobels);
         if(is_coarsest){
             // 最粗层要做全局粗搜, 一次跑完整链即可, 与旧实现完全一致。
             appendSuffixNodes(manager, mag_thresh_l2, cur_T, imgCols, lm_pyramid[cur_l][0]);
@@ -1336,7 +1403,13 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
         }else{
             // 细层先只跑前缀; 后缀等候选区域确定后再按需补算。
             manager.arrange(imgRows, imgCols);
-            manager.process({src_at[cur_l]}, {sobel_a[cur_l], sobel_b[cur_l]});
+            if(drop_sobels){
+                // 链尾是 Gauss5x1withPyrdown(输出 CV_16S), 拿 sobel_a 的缓冲接住
+                // 无用的平滑图输出, 仅满足 process 的出参契约。
+                manager.process({src_at[cur_l]}, {sobel_a[cur_l]});
+            }else{
+                manager.process({src_at[cur_l]}, {sobel_a[cur_l], sobel_b[cur_l]});
+            }
         }
 #ifdef DEBUG_MATCH_TIME
         timer.out("fusion time");
@@ -1401,6 +1474,8 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
     // ---- 阶段 4: 逐层按候选覆盖的 tile 计算细层响应图。
     // 只写活跃 tile, 其余位置保持 0; similarityLocal 只会读到矩形内的位置。
     const bool use_roi = enable_roi_response_map && roi_response_map_enabled() && levels > 1;
+    // 快速模式: 细层响应图整段跳过
+    if (!skip_fine)
     for (int l = levels - 2; l >= 0; --l)
     {
         std::vector<cv::Rect> regions;
@@ -1449,9 +1524,38 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
 #endif
 
     // ---- 阶段 5: 逐层局部精化并汇总结果
-    for (size_t i = 0; i < works.size(); ++i)
-        matchClass(lm_pyramid, sizes, threshold, matches, works[i].class_id,
-                   *works[i].template_pyramids, &works[i].candidates);
+    if (skip_fine)
+    {
+        // 快速模式: 粗层候选即最终结果。候选收集时为了不漏用了 threshold-margin,
+        // 这里按用户阈值精确过滤恢复阈值语义, 然后直接返回(位姿由上层 ICP 精修)。
+        // 注意: 粗层候选坐标在"最粗层"坐标系, 下游(match(params) / ICP)一律按
+        // L0 坐标解释, 必须先做每级 x*2+1 的层级映射(等价于 march-up 不带精化的部分)。
+        const int steps_up = levels - 1;
+        for (size_t i = 0; i < works.size(); ++i)
+        {
+            std::vector<std::vector<Match>>& by_tpl = works[i].candidates;
+            for (size_t t = 0; t < by_tpl.size(); ++t)
+            {
+                std::vector<Match>& cands = by_tpl[t];
+                for (size_t m = 0; m < cands.size(); ++m)
+                {
+                    for (int k = 0; k < steps_up; ++k)
+                    {
+                        cands[m].x = cands[m].x * 2 + 1;
+                        cands[m].y = cands[m].y * 2 + 1;
+                    }
+                }
+                std::vector<Match>::iterator new_end = std::remove_if(cands.begin(), cands.end(),
+                                                                      MatchPredicate(threshold));
+                cands.erase(new_end, cands.end());
+                matches.insert(matches.end(), cands.begin(), cands.end());
+            }
+        }
+    }
+    else
+        for (size_t i = 0; i < works.size(); ++i)
+            matchClass(lm_pyramid, sizes, threshold, matches, works[i].class_id,
+                       *works[i].template_pyramids, &works[i].candidates);
 
     // Sort matches by similarity, and prune any duplicates introduced by pyramid refinement
     std::sort(matches.begin(), matches.end());
@@ -1576,8 +1680,29 @@ std::vector<Match> Detector::match(Mat source, const MatchParams& params)
         ms.resize(static_cast<size_t>(params.max_matches));
 
     // 7. ICP 精修(开关在这里)
+    icp_scene_roi_pending_valid_ = false;
     if (params.use_refine && !ms.empty())
     {
+        // SBM_ICP_SCENE_ROI=1: 场景点云只需覆盖各结果邻域的并集。
+        // 结果只会查询自身附近的场景点(max_dist_diff=4px), 并集外扩 32px 后
+        // 点云与全图构建对 ICP 完全等效, 但 Canny/facet/KD-tree 的开销按面积缩减。
+        if (icp_scene_roi_enabled())
+        {
+            cv::Rect union_rect;
+            for (size_t i = 0; i < ms.size(); ++i)
+            {
+                cv::Rect r(ms[i].x - ICP_SCENE_ROI_MARGIN, ms[i].y - ICP_SCENE_ROI_MARGIN,
+                           ms[i].width + 2 * ICP_SCENE_ROI_MARGIN,
+                           ms[i].height + 2 * ICP_SCENE_ROI_MARGIN);
+                union_rect = (i == 0) ? r : union_rect | r;
+            }
+            union_rect &= cv::Rect(0, 0, dx_.cols, dx_.rows);
+            if (!union_rect.empty()){
+                icp_scene_roi_pending_ = union_rect;
+                icp_scene_roi_pending_valid_ = true;
+            }
+        }
+
         std::vector<Match> refined;
         refined.reserve(ms.size());
         for (size_t i = 0; i < ms.size(); ++i)
@@ -1620,14 +1745,6 @@ cv::Rect Detector::matchRect(const Match& match) const
     return cv::Rect(match.x, match.y, tp[0].width, tp[0].height);
 }
 
-// Used to filter out weak matches
-struct MatchPredicate
-{
-    MatchPredicate(float _threshold) : threshold(_threshold) {}
-    bool operator()(const Match &m) { return m.similarity < threshold; }
-    float threshold;
-};
-
 // 粗层候选阈值裕量(环境变量 SBM_COARSE_MARGIN 可覆盖)。
 // 最粗层模板特征数逐层减半、T 容差更大, 同一位姿的粗层得分系统性低于细层:
 // 实测 [4,8,16] 金字塔下, 最终 95.9 分的目标在粗层只有 80~89 分 —— 若把用户阈值
@@ -1638,9 +1755,9 @@ struct MatchPredicate
 static float coarse_threshold_margin()
 {
     static const float v = []() -> float {
-        const char* env = std::getenv("SBM_COARSE_MARGIN");
-        if(env){
-            float f = static_cast<float>(std::atof(env));
+        std::string env;
+        if(env_str("SBM_COARSE_MARGIN", env)){
+            float f = static_cast<float>(std::atof(env.c_str()));
             if(f >= 0.f && f < 100.f) return f;
         }
         return 20.f;
@@ -1655,9 +1772,9 @@ static float coarse_threshold_margin()
 static int max_candidates_per_template()
 {
     static const int v = []() -> int {
-        const char* env = std::getenv("SBM_MAX_CAND_PER_TPL");
-        if(env){
-            int val = std::atoi(env);
+        std::string env;
+        if(env_str("SBM_MAX_CAND_PER_TPL", env)){
+            int val = std::atoi(env.c_str());
             if(val > 0) return val;
         }
         return 8;
@@ -2226,15 +2343,61 @@ RegistrationResult Detector::refine(const Match& match) {
     // 优化: 场景边缘点云 + KD-tree 缓存。
     // 原实现每个 match 精修都重建一次: 全图 Canny + 逐边缘点亚像素 facet 模型 + KD-tree,
     // 同一帧 match() 里的 N 个结果就重复 N 次(每次几十毫秒级)。
-    // dx_/dy_ 的数据指针每帧都会变, 用它作为缓存有效性判据。
-    if (!scene_cache_valid_
-        || scene_cache_dx_.data != this->dx_.data
-        || scene_cache_dy_.data != this->dy_.data
-        || scene_cache_dx_.size() != this->dx_.size())
+    // 重建判据: dx_/dy_ 内容比对(memcmp 缓存副本) + ROI 是否变化。
+    // 缓冲池复用使每帧数据指针不变, 旧"指针相同 = 内容相同"判据在视频流下会让
+    // ICP 一直用第一帧的边缘点云; 内容相同则点云逐位相同, 比对开销(两幅 16S 图,
+    // case3 约 6MB)不到 1ms, 远小于重建(Canny + 亚像素 facet + KD-tree)。
+    const bool dx_same =
+        scene_cache_valid_
+        && scene_cache_dx_.size() == this->dx_.size()
+        && scene_cache_dx_.type() == this->dx_.type()
+        && this->dx_.isContinuous() && scene_cache_dx_.isContinuous()
+        && std::memcmp(scene_cache_dx_.data, this->dx_.data,
+                       this->dx_.total() * this->dx_.elemSize()) == 0;
+    const bool dy_same =
+        scene_cache_valid_
+        && scene_cache_dy_.size() == this->dy_.size()
+        && scene_cache_dy_.type() == this->dy_.type()
+        && this->dy_.isContinuous() && scene_cache_dy_.isContinuous()
+        && std::memcmp(scene_cache_dy_.data, this->dy_.data,
+                       this->dy_.total() * this->dy_.elemSize()) == 0;
+    const bool roi_same =
+        scene_cache_used_roi_ == icp_scene_roi_pending_valid_
+        && (!icp_scene_roi_pending_valid_ || scene_cache_roi_ == icp_scene_roi_pending_);
+    if (!scene_cache_valid_ || !dx_same || !dy_same || !roi_same)
     {
-        scene_cache_.init_Scene_kdtree_cpu(this->dx_, this->dy_, kdtree_cache_);
-        scene_cache_dx_ = this->dx_;
-        scene_cache_dy_ = this->dy_;
+        {
+        auto scene_t0 = std::chrono::steady_clock::now();
+        if (icp_scene_roi_pending_valid_)
+        {
+            // 只按 ROI 视图构建; 点云坐标经 offset 平移回全图坐标系,
+            // 后续 query / ICP 与全图构建完全一致。ROI 覆盖本帧全部结果的邻域
+            // (match(img, MatchParams) 里已按并集计算), 邻域内的 Canny 结果
+            // 与全图一致(边缘距 ROI 边界 >= 16px), 点云逐点相同。
+            cv::Mat dx_roi = this->dx_(icp_scene_roi_pending_);
+            cv::Mat dy_roi = this->dy_(icp_scene_roi_pending_);
+            scene_cache_.init_Scene_kdtree_cpu(dx_roi, dy_roi, kdtree_cache_,
+                4.0f, 30.f, 60.f,
+                float(icp_scene_roi_pending_.x), float(icp_scene_roi_pending_.y));
+        }
+        else
+        {
+            scene_cache_.init_Scene_kdtree_cpu(this->dx_, this->dy_, kdtree_cache_);
+        }
+        if (roi_verbose()){
+            const double scene_ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - scene_t0).count();
+            fprintf(stderr, "[icp] scene build %.2f ms roi=%d(%dx%d) pts=%zu\n",
+                    scene_ms, int(icp_scene_roi_pending_valid_),
+                    icp_scene_roi_pending_.width, icp_scene_roi_pending_.height,
+                    kdtree_cache_.pcd_buffer.size());
+        }
+        }
+        // 存副本作为下一帧的比对基准(clone, 独立于跨帧缓冲池)
+        scene_cache_dx_ = this->dx_.clone();
+        scene_cache_dy_ = this->dy_.clone();
+        scene_cache_roi_ = icp_scene_roi_pending_;
+        scene_cache_used_roi_ = icp_scene_roi_pending_valid_;
         scene_cache_valid_ = true;
     }
     // 4. 执行 ICP

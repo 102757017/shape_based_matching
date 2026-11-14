@@ -31,6 +31,20 @@
 #endif
 namespace simple_fusion {
 
+// MSVC 下 std::getenv 触发 C4996; 统一走 _dupenv_s(用完 free), 其他平台直接 getenv。
+inline bool env_flag_enabled(const char* name){
+#ifdef _MSC_VER
+    char* env = nullptr;
+    size_t len = 0;
+    if(_dupenv_s(&env, &len, name) != 0 || env == nullptr) return false;
+    const bool v = true;
+    std::free(env);
+    return v;
+#else
+    return std::getenv(name) != nullptr;
+#endif
+}
+
 class SimpleTimer
 {
 public:
@@ -1549,6 +1563,16 @@ public:
           cur_T(cur_T_temp), imgCols(imgCols_temp){
         linearize_row_step = imgCols / cur_T;
         have_special_headers = true;
+        // 优化(profiler 实测全流水线最热节点): 8 个方向的响应值只由 spread 字节 v 决定
+        // (hit->scores[0], side->scores[1], 否则 0), 预计算 256x8 查表后,
+        // 内循环从每像素 24 次掩码+三目 压成 1 次查表 + 8 个 store, 数值逐位一致。
+        for(int v = 0; v < 256; ++v){
+            for(int ori = 0; ori < 8; ++ori){
+                lut8_[size_t(v) * 8 + ori] =
+                    (hit_mask[ori] & v) ? scores[0]
+                                        : ((side_mask[ori] & v) ? scores[1] : uint8_t(0));
+            }
+        }
     }
 
     void link_special_header(const cv::Rect &cur_roi) override {
@@ -1584,15 +1608,10 @@ public:
                     uint8_t* m0 = mem[0]; uint8_t* m1 = mem[1]; uint8_t* m2 = mem[2]; uint8_t* m3 = mem[3];
                     uint8_t* m4 = mem[4]; uint8_t* m5 = mem[5]; uint8_t* m6 = mem[6]; uint8_t* m7 = mem[7];
                     for (int c = tileT_c; c < end_c; c += cur_T){
-                        const uint8_t v = src[c];
-                        *m0 = (hit_mask[0] & v) ? scores[0] : ((side_mask[0] & v) ? scores[1] : uint8_t(0));
-                        *m1 = (hit_mask[1] & v) ? scores[0] : ((side_mask[1] & v) ? scores[1] : uint8_t(0));
-                        *m2 = (hit_mask[2] & v) ? scores[0] : ((side_mask[2] & v) ? scores[1] : uint8_t(0));
-                        *m3 = (hit_mask[3] & v) ? scores[0] : ((side_mask[3] & v) ? scores[1] : uint8_t(0));
-                        *m4 = (hit_mask[4] & v) ? scores[0] : ((side_mask[4] & v) ? scores[1] : uint8_t(0));
-                        *m5 = (hit_mask[5] & v) ? scores[0] : ((side_mask[5] & v) ? scores[1] : uint8_t(0));
-                        *m6 = (hit_mask[6] & v) ? scores[0] : ((side_mask[6] & v) ? scores[1] : uint8_t(0));
-                        *m7 = (hit_mask[7] & v) ? scores[0] : ((side_mask[7] & v) ? scores[1] : uint8_t(0));
+                        // 8 个输出查同一行 2KB LUT(常驻 L1), 每像素 1 次读 + 8 个散写
+                        const uint8_t* resp8 = &lut8_[size_t(src[c]) * 8];
+                        m0[0] = resp8[0]; m1[0] = resp8[1]; m2[0] = resp8[2]; m3[0] = resp8[3];
+                        m4[0] = resp8[4]; m5[0] = resp8[5]; m6[0] = resp8[6]; m7[0] = resp8[7];
                         ++m0; ++m1; ++m2; ++m3; ++m4; ++m5; ++m6; ++m7;
                     }
                     // 该块行结束: 8 张 lm 的写指针各推进一个块行(row_step), 与旧实现一致
@@ -1633,6 +1652,8 @@ public:
     const uint8_t scores[2] = {4, 3};
     const uint8_t hit_mask[8] = { 1,   2, 4,  8,  16, 32, 64,  128};
     const uint8_t side_mask[8] = {130, 5, 10, 20, 40, 80, 160, 65};
+    // v -> 8 个方向的响应值 (构造期由上面三张表展开)
+    alignas(64) uint8_t lut8_[256 * 8] = {};
 };
 
 class ProcessManager {
@@ -1775,7 +1796,7 @@ public:
     }
 
     void process(const std::vector<cv::Mat>& in_v, const std::vector<cv::Mat>& out_v){
-    {static const bool trace = std::getenv("SBM_FUSION_TRACE")!=nullptr;
+    {static const bool trace = env_flag_enabled("SBM_FUSION_TRACE");
      if(trace) fprintf(stderr, "[trace] process enter: rois=%d buffers=%zu footprint=%d threads=%d\n",
          (int)update_rois_.size(), fusion_buffers_.size(), maxMemoFootprint_, num_threads_);}
 
@@ -1814,10 +1835,10 @@ std::string omp_profile_str;
     filter_buffer[0] = buffer_0 + aligned256_after_n_char(buffer_0);
     filter_buffer[1] = buffer_1 + aligned256_after_n_char(buffer_1);
 
-    {static const bool trace = std::getenv("SBM_FUSION_TRACE")!=nullptr;
+    {static const bool trace = env_flag_enabled("SBM_FUSION_TRACE");
      if(trace) fprintf(stderr, "[trace] tid=%d buffers ready, nodes=%d\n", tid, (int)nodes_.size());}
     auto nodes_private = deep_copy_shared_ptr_vec(nodes_);
-    {static const bool trace = std::getenv("SBM_FUSION_TRACE")!=nullptr;
+    {static const bool trace = env_flag_enabled("SBM_FUSION_TRACE");
      if(trace) fprintf(stderr, "[trace] tid=%d nodes cloned\n", tid);}
 
 #ifdef _OPENMP
@@ -1898,11 +1919,11 @@ std::string omp_profile_str;
         }
 
         // update one by one
-        {static const bool trace = std::getenv("SBM_FUSION_TRACE")!=nullptr;
+        {static const bool trace = env_flag_enabled("SBM_FUSION_TRACE");
          if(trace) fprintf(stderr, "[trace] tid=%d tile(%d,%d %dx%d) node0/%d\n",
              tid, cur_roi.x, cur_roi.y, cur_roi.width, cur_roi.height, (int)nodes_private.size());}
         for(int i=0; i<nodes_private.size(); i++){ 
-            {static const bool trace = std::getenv("SBM_FUSION_TRACE")!=nullptr;
+            {static const bool trace = env_flag_enabled("SBM_FUSION_TRACE");
              if(trace) fprintf(stderr, "[trace] tid=%d tile(%d,%d) node %d %s\n",
                  tid, cur_roi.x, cur_roi.y, i, nodes_private[i]->op_name.c_str());}
             nodes_private[i]->update();

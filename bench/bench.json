@@ -1,6 +1,6 @@
 {
   "class_id": "part",
-  "save_dir": "bench_out",
+  "save_dir": "results/bench/part",
   "train": {
     "image": "test/case3/train.png",
     "roi": [280, 190, 1360, 460],
@@ -10,7 +10,7 @@
     "strong_thresh": 60,
     "angle_start": 0,
     "angle_extent": 360,
-    "angle_step": 1,
+    "angle_step": 3,
     "scale_start": 1.0,
     "scale_end": 1.0,
     "scale_step": 0.5

@@ -484,12 +484,24 @@ namespace line2Dup
 
         cv::Mat dx_, dy_; // dx dy recorded for icp
 
-        // ---- ICP 场景缓存(优化): dx_/dy_ 不变时, 边缘点云 + KD-tree 只建一次。
+        // ---- ICP 场景缓存(优化): dx_/dy_ 内容不变时, 边缘点云 + KD-tree 只建一次。
+        // 判据是内容比对(memcmp 当前 dx_/dy_ 与缓存副本): dx_/dy_ 走跨帧缓冲池后每帧
+        // 数据指针不变, "指针相同 = 内容相同"的旧判据在视频流下会让 ICP 一直用第一帧
+        // 的边缘点云; 而纯"每帧必重建"又让静态图重复匹配白付 ~10ms。内容相同则点云
+        // 逐位相同, 两种负载下都严格正确(比对开销 ~0.6ms, 远小于重建)。
         // 注意: Detector 本身非线程安全(fusion_buffers 等成员已共享), 缓存同样如此。
         ::Scene_kdtree scene_cache_;
         ::KDTree_cpu kdtree_cache_;
         cv::Mat scene_cache_dx_, scene_cache_dy_;
         bool scene_cache_valid_ = false;
+        // 本帧 ICP 场景点云只需覆盖各匹配结果的邻域(环境变量 SBM_ICP_SCENE_ROI 开启)。
+        // match(img, MatchParams) 在精修循环前把所有结果的包围盒(外扩 ICP_SCENE_ROI_MARGIN)
+        // 的并集存到这里, refine() 构建点云时只用 ROI 视图 + 坐标平移, 结果不变、点云变小。
+        cv::Rect icp_scene_roi_pending_;
+        bool icp_scene_roi_pending_valid_ = false;
+        // 缓存实际使用的 ROI(内容相同但 ROI 变了也要重建)
+        cv::Rect scene_cache_roi_;
+        bool scene_cache_used_roi_ = false;
 
         /**
          * \brief 对单个 match 做 ICP 精修(手动版)
