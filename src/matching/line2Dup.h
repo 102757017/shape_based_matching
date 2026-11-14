@@ -502,6 +502,12 @@ namespace line2Dup
         // 缓存实际使用的 ROI(内容相同但 ROI 变了也要重建)
         cv::Rect scene_cache_roi_;
         bool scene_cache_used_roi_ = false;
+        // "点云是否需要重建"的判定(refine 里的内容比对 + ROI 对比)每帧只做一次:
+        // refine 会被逐结果/逐用途调用多次, N 个结果重复 N 次 6MB 级 memcmp 是白付。
+        // 低层 match() 开新帧时把 check_done_ 置回 false, 本帧第一次 refine() 做
+        // 判定并把结论存 up_to_date_, 后续调用直接复用。
+        bool scene_cache_check_done_ = false;
+        bool scene_cache_up_to_date_ = false;
 
         /**
          * \brief 对单个 match 做 ICP 精修(手动版)

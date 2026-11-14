@@ -1301,8 +1301,10 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
     dx_ = cv::Mat();
     dy_ = cv::Mat();
     // 新的一帧开始, 上一帧的"ICP 场景 ROI 待建"标记随之作废
-    // (match(img, MatchParams) 会在精修前按本帧结果重新计算)
+    // (match(img, MatchParams) 会在精修前按本帧结果重新计算);
+    // 场景缓存"是否需重建"的判定结论同理作废, 本帧第一次 refine() 重新判定。
     icp_scene_roi_pending_valid_ = false;
+    scene_cache_check_done_ = false;
 
 #ifdef DEBUG_MATCH_TIME
     Timer timer;
@@ -2347,24 +2349,31 @@ RegistrationResult Detector::refine(const Match& match) {
     // 缓冲池复用使每帧数据指针不变, 旧"指针相同 = 内容相同"判据在视频流下会让
     // ICP 一直用第一帧的边缘点云; 内容相同则点云逐位相同, 比对开销(两幅 16S 图,
     // case3 约 6MB)不到 1ms, 远小于重建(Canny + 亚像素 facet + KD-tree)。
-    const bool dx_same =
-        scene_cache_valid_
-        && scene_cache_dx_.size() == this->dx_.size()
-        && scene_cache_dx_.type() == this->dx_.type()
-        && this->dx_.isContinuous() && scene_cache_dx_.isContinuous()
-        && std::memcmp(scene_cache_dx_.data, this->dx_.data,
-                       this->dx_.total() * this->dx_.elemSize()) == 0;
-    const bool dy_same =
-        scene_cache_valid_
-        && scene_cache_dy_.size() == this->dy_.size()
-        && scene_cache_dy_.type() == this->dy_.type()
-        && this->dy_.isContinuous() && scene_cache_dy_.isContinuous()
-        && std::memcmp(scene_cache_dy_.data, this->dy_.data,
-                       this->dy_.total() * this->dy_.elemSize()) == 0;
-    const bool roi_same =
-        scene_cache_used_roi_ == icp_scene_roi_pending_valid_
-        && (!icp_scene_roi_pending_valid_ || scene_cache_roi_ == icp_scene_roi_pending_);
-    if (!scene_cache_valid_ || !dx_same || !dy_same || !roi_same)
+    // 判定本身每帧只做一次(dx_/dy_ 在一帧内不会再变): refine 会被逐结果调用 N 次,
+    // 重复的 memcmp 全是白付。
+    if (!scene_cache_check_done_)
+    {
+        const bool dx_same =
+            scene_cache_valid_
+            && scene_cache_dx_.size() == this->dx_.size()
+            && scene_cache_dx_.type() == this->dx_.type()
+            && this->dx_.isContinuous() && scene_cache_dx_.isContinuous()
+            && std::memcmp(scene_cache_dx_.data, this->dx_.data,
+                           this->dx_.total() * this->dx_.elemSize()) == 0;
+        const bool dy_same =
+            scene_cache_valid_
+            && scene_cache_dy_.size() == this->dy_.size()
+            && scene_cache_dy_.type() == this->dy_.type()
+            && this->dy_.isContinuous() && scene_cache_dy_.isContinuous()
+            && std::memcmp(scene_cache_dy_.data, this->dy_.data,
+                           this->dy_.total() * this->dy_.elemSize()) == 0;
+        const bool roi_same =
+            scene_cache_used_roi_ == icp_scene_roi_pending_valid_
+            && (!icp_scene_roi_pending_valid_ || scene_cache_roi_ == icp_scene_roi_pending_);
+        scene_cache_up_to_date_ = dx_same && dy_same && roi_same;
+        scene_cache_check_done_ = true;
+    }
+    if (!scene_cache_up_to_date_)
     {
         {
         auto scene_t0 = std::chrono::steady_clock::now();
@@ -2399,6 +2408,7 @@ RegistrationResult Detector::refine(const Match& match) {
         scene_cache_roi_ = icp_scene_roi_pending_;
         scene_cache_used_roi_ = icp_scene_roi_pending_valid_;
         scene_cache_valid_ = true;
+        scene_cache_up_to_date_ = true;   // 重建后本帧内直接复用
     }
     // 4. 执行 ICP
     // 明确指定命名空间 cuda_icp::sim3

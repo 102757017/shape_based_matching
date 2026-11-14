@@ -1322,11 +1322,16 @@ public:
 class Spreadnx1Node_8U_8U : public FilterNode {
 public:
     Spreadnx1Node_8U_8U(int n_temp) : FilterNode("spreadnx1", CV_8U, 1, CV_8U, 1, n_temp, 1), n_spread(n_temp) {}
+    // 各输入行的行指针改放栈数组(同链 Gauss5x1withPyrdown 的先例): 原来每行
+    // 构造一次 std::vector, 整帧数千次小 malloc 全是白付。链上实际 n_spread =
+    // T+1(T∈{4,8,16} → ≤17), 上限 64 防御性覆盖更大 T, 超出直接报错。
+    static constexpr int kMaxSpreadRows = 64;
     void update_simple(int start_r, int start_c, int end_r, int end_c) override {
+        CV_Assert(op_row <= kMaxSpreadRows);
         for(int r = start_r; r < end_r; r++){
             int c = start_c;
 
-            std::vector<uint8_t*> parent_buf_ptr(op_row);
+            uint8_t* parent_buf_ptr[kMaxSpreadRows];
             uint8_t** parent_buf_ptr_center = &parent_buf_ptr[op_row/2];
             parent_buf_ptr_center[0] = in_headers[0].ptr<uint8_t>(r, c);
             for(int i=1; i<=op_row/2; i++){
@@ -1349,9 +1354,10 @@ public:
     }
     void update_simd(int start_r, int start_c, int end_r, int end_c) override{
         const int simd_step = mipp::N<int8_t>();
+        CV_Assert(op_row <= kMaxSpreadRows);
         for(int r = start_r; r < end_r; r++){
             int c = start_c;
-            std::vector<uint8_t*> parent_buf_ptr(op_row);
+            uint8_t* parent_buf_ptr[kMaxSpreadRows];
             uint8_t** parent_buf_ptr_center = &parent_buf_ptr[op_row/2];
             parent_buf_ptr_center[0] = in_headers[0].ptr<uint8_t>(r, c);
             for(int i=1; i<=op_row/2; i++){

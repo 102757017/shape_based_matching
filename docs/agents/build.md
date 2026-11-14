@@ -217,6 +217,11 @@ cmake -S . -B build -DSBM_FUSION_PROFILE=ON
    内循环 24 次掩码+三目 → 1 次查表 + 8 个 store，节点耗时减半，数值逐位一致。
    同轮还删掉了 dx_/dy_ 每帧的 `setTo(0)`（Sobel 节点按 tile 全覆写，置零是死功）。
    case3 默认 21~26ms → **13.4ms**，fast+ROI → **~10ms**，case1 fast+ROI → **4.8ms**。
+10. **（五轮）三处小改动**（详见 `docs/OPTIMIZATION_REPORT.md` 五轮章节）：①
+   `matcher_core` 只对非连续输入 clone（原来每帧无条件深拷整幅图，case3 4.7MB）；②
+   ICP 场景缓存"是否需重建"判定（memcmp 内容比对）每帧只做一次——原来 N 个结果
+   逐个 refine 就重复 N 次；③ `Spreadnx1Node` 每行 vector 改栈数组。case3 默认
+   12.5 → **~10.7ms**，fast+ROI 8.4 → **6.4ms**，结果逐位一致，smoke 全绿。
 
 试过但**没有收益**、别再重复的方向（都实测过）：
 

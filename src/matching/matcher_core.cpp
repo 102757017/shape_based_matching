@@ -506,7 +506,11 @@ std::vector<MatchResult> MatcherCore::match(
         image_to_match.copyTo(padded(cv::Rect(0, 0, orig_w, orig_h)));
         image_to_match = padded;
     }
-    image_to_match = image_to_match.clone();   // 保证内存连续 (MIPP 16 字节步长要求)
+    // 保证内存连续 (MIPP 16 字节步长要求): need_pad 产出的 padded 本身就是连续新 Mat,
+    // 传入的连续图无需拷贝, 只有 ROI 视图等非连续输入才需要 clone(每帧全图深拷贝
+    // 对大图是 0.3~1ms 级的纯开销, 下游对这张图只读)。
+    if (!image_to_match.isContinuous())
+        image_to_match = image_to_match.clone();
 
     // 场景 mask 预处理: 尺寸须与输入一致, 跟随补边, 非0即参与
     cv::Mat mask_to_use;

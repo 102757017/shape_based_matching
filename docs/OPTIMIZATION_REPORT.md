@@ -175,3 +175,15 @@ SBM_ICP_SCENE_ROI=1      # ICP 场景点云按匹配邻域并集构建(结果不
 - 场景 facet 模型内部（getMagNeighbourhood 等）仍有逐点 vector 堆分配与标量特征值分解，可进一步 SIMD（只影响视频流每帧重建，静态重匹配已走内容比对缓存）。
 - `respLinearizeTxT` 查表化后剩余成本主要是 8 路散写本身；再快需要 AVX-512 scatter 或按相位重排 lm 布局（改数据布局会动 similarity 访问模式，风险高）。
 - `pyramid=[8]` 单层模式实测反而更慢（整链+粗搜全部上移到全分辨率）——别再试这条路，"跳细层"必须走 SBM_SKIP_FINE_LEVEL 这种"粗层直出"实现。
+
+# 五轮优化（本机 i5-8250U 实测）
+
+针对「还能否进一步优化」重新扫了一遍代码，找到 3 个前四轮未覆盖的点：**能，且都是小改动。** case3 默认 12.5 → ~10.7 ms，fast+ROI 8.4 → 6.4 ms，case1 默认 12.4 → 11.1 ms；两种模式的精修位姿与改动前逐位一致，smoke 全绿（模式等价 dpos=0.00px、平移同步精确）。
+
+1. **matcher_core 每帧无条件 clone 整幅输入图**（`matcher_core.cpp`）：`need_pad` 产出的 padded 本身就是连续新 Mat，clone 纯多余；用户传入的连续图也不需要拷。改为仅 `!isContinuous()` 才 clone（ROI 视图等非连续输入保持原行为）。下游对这张图只读（fusion 节点只写各自的 pool 缓冲），case3 每帧省一次 4.7MB 全图 memcpy。**这是本轮最大头。**
+2. **ICP 场景缓存"是否需重建"判定每帧只做一次**（`line2Dup.cpp` refine + `line2Dup.h` 新增 `scene_cache_check_done_/up_to_date_`）：判定（两幅 16S 图 ~6MB 的 memcmp + ROI 对比）原来在 refine() 里，而 match() 对 N 个结果逐个调 refine——多实例场景每帧重复 N 次全图 memcmp。低层 match() 开新帧时重置 flag，本帧第一次 refine() 判定一次、结论存成员复用；`computeIoU` 的 refine 调用同轮受益。基准 count=1 看不到差异，收益随结果数线性放大（视频流多实例最明显）。shift staleness 回归（smoke ②）确认内容变化仍正确触发重建。
+3. **`Spreadnx1Node` 每行 vector 堆分配改栈数组**（`fusion.h`，simple/simd 两个变体）：行指针数组照抄同链 `Gauss5x1withPyrdown` 的栈数组先例，整帧省数千次小 malloc；上限 64 + `CV_Assert` 防御异常大的 spread（链上实际 T+1 ≤ 17）。
+
+注意测量噪声：本机连续压测时前几轮读数系统性偏高（14.5+ms），冷却后回落到 10.7ms——跨会话对比务必同状态多轮取最小。
+
+五轮后的剩余方向（与四轮遗留一致，均未实施）：快速模式 Sobel/dxy 裁到候选 ROI（~2ms，风险中）；facet 场景模型去堆分配 + SIMD（只惠及视频流每帧重建路径）；KDTree build_tree 层内并行；tile 尺寸调参。GPU 路径核实结论：`init_Scene_kdtree_cuda` 只有声明无定义、匹配主链无 CUDA 实现，只能加速 ~1ms 级的 ICP，投入产出比低。
