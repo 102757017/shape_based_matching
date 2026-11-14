@@ -81,6 +81,8 @@ REM     .cu files are excluded. Machines that have a GPU can add -DUSE_CUDA=ON.
 REM   - SBM_SIMD_LEVEL defaults to AVX2, this machine's baseline. If the target CPU
 REM     lacks AVX2, append -DSBM_SIMD_LEVEL=SSE2 or NONE to avoid a runtime SIGILL.
 set "BUILD_DIR=%SCRIPT_DIR%..\build"
-"%CMAKE%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOpenCV_DIR=%OpenCV_DIR% -DOpenCV_ARCH=x64 -DOpenCV_RUNTIME=vc16 -DEIGEN3_ROOT=%EIGEN3_ROOT% -DPYTHON_EXECUTABLE=%PYTHON_EXECUTABLE% -B "%BUILD_DIR%" -S "%SCRIPT_DIR%.."
+REM Quote every -D that carries a path: install dirs may contain spaces
+REM (e.g. "D:/portable program/python311/python.exe") and cmd would split them.
+"%CMAKE%" -G Ninja -DCMAKE_BUILD_TYPE=Release -DOpenCV_DIR="%OpenCV_DIR%" -DOpenCV_ARCH=x64 -DOpenCV_RUNTIME=vc16 -DEIGEN3_ROOT="%EIGEN3_ROOT%" -DPYTHON_EXECUTABLE="%PYTHON_EXECUTABLE%" -B "%BUILD_DIR%" -S "%SCRIPT_DIR%.."
 if errorlevel 1 exit /b 1
 echo [DONE] Config written to %BUILD_DIR%. Next: run scripts\build.bat

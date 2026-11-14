@@ -38,5 +38,6 @@ if not exist "%DLL%" (
     exit /b 1
 )
 
-%PY% "%SCRIPT_DIR%check_abi.py" --dll "%DLL%" --libs "%SBM_CONSUMER_LIBS%" --cs "%SBM_CONSUMER_CS%"
+REM Quote %PY%: it may be a full path containing spaces (or "py -3").
+"%PY%" "%SCRIPT_DIR%check_abi.py" --dll "%DLL%" --libs "%SBM_CONSUMER_LIBS%" --cs "%SBM_CONSUMER_CS%"
 exit /b %errorlevel%
