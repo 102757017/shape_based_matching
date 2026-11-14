@@ -166,6 +166,19 @@ void printDetectStats(const DetectStats& s) {
                 s.sub_n[i] ? s.sub_ms[i] / (double)s.sub_n[i] : 0.0);
   }
 
+  // 输出自洽校验: 子阶段是顶层阶段内部区间的按名聚合, 累计耗时不可能超过
+  // 总锚点(顶层阶段本身含嵌套, sum(non-nested) 超过 100% 是正常现象, 但单个
+  // 子阶段超过总锚点必然是计时器状态污染 —— 曾发生过 ScopedPhase 顶层分支
+  // sub_id_ 未初始化, 顶层耗时被灌进子阶段槽, 表现为 fit(arc_single) 虚高
+  // 110ms 且 n=5 恰好等于顶层阶段个数)。发现即报警, 别再靠人眼比对。
+  for (int i = 0; i < s.sub_count; ++i) {
+    if (s.sub_ms[i] > s.total_ms * 1.05) {
+      std::printf("    [WARN] profile inconsistent: sub '%s' %.2f ms exceeds "
+                  "total anchor %.2f ms\n",
+                  s.sub_names[i], s.sub_ms[i], s.total_ms);
+    }
+  }
+
   const double phase_sum = s.gradient_ms + s.lsd_ms + s.arc_group_ms +
       s.initial_ellipses_ms + s.clustering_ms + s.candidate_scan_ms +
       s.refine_ms;

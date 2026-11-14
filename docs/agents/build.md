@@ -122,6 +122,10 @@ scripts\smoke.bat
   `check_gradients.bat`（**梯度级逐位回归**：default vs fast 的 dx_/dy_ 必须全图
   0 差异——捕获位姿断言看不到的 fusion 链偏差；边界环差异的语义见
   `docs/agents/fusion-internals.md`，需接受时给脚本传 `--allow-ring`）；
+  `check_ellipse.bat`（**椭圆双路回归**：standard 路线程数自洽、AAMED 串行/tile
+  确定性、golden 签名逐位比对——AAMED 对舍入混沌，见
+  `docs/ellipse_compare_report.md` 第 9 节；换 OpenCV 版本属预期漂移，确认有意后
+  `check_ellipse.bat --update` 重生成并随代码提交）；
   最后是可选的 ABI 契约检查 `check_abi.bat`。
 - 任一项不满足即打印 `[FAIL]` 并退出非 0，同时把程序输出 dump 出来便于排查
   （check_result 的日志在 `%TEMP%\sbm_check_result\`）。
@@ -153,6 +157,7 @@ cmake -S . -B build -DELLIPSE_BENCH_PROFILE=ON
 | 变量 | 作用 |
 |---|---|
 | `SBM_SKIP_FINE_LEVEL=1` | 快速模式：最粗层粗搜出候选后直接返回（score=粗层得分，系统性略高），位姿由 ICP 兜底；case3 实测 24ms → 15ms |
+| `SBM_AAMED_TILED_TRACE=1` | AAMED 轮廓追踪 tile 并行（opt-in，默认关）：非位等价但确定性、F1/IoU 与串行逐项相同；并行区加速 ~4.7× 被跨纹重复追踪吃掉，本机净收益≈0，多核机器可试；`SBM_AAMED_TILED_R` 覆盖条纹数。详见 `docs/ellipse_compare_report.md` 9.5 节 |
 | `SBM_ICP_SCENE_ROI=1` | ICP 场景点云按匹配邻域并集构建（结果不变）；配合 facet 并行化，场景构建 21ms → 6ms |
 | `SBM_FAST_DXY_ROI=1` | （opt-in，默认关）快速模式下 L0 的 Sobel/dxy 只按候选邻域 tile 补算。边界环 1px 的梯度语义与旧路径不同（环内逐位一致），且隐含场景 ROI 语义；含跨帧覆盖率门控（约 40% tile 为盈亏点），case1 实测 -6.6%，详见报告六轮章节 |
 | `SBM_ROI_VERBOSE=1` | 打印每层 tile 覆盖率、粗层候选数与场景点云构建耗时 |

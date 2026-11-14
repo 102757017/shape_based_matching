@@ -156,6 +156,12 @@ int main(int argc, char** argv) {
         std::printf("failed to load image: %s\n", in_path.c_str());
         return 1;
     }
+#ifdef SBM_ELLIPSE_PROFILE
+    // 口径提示: profile 构建会强制单线程, 计时口径与生产构建不可比。
+    // 本会话曾因 profile 意外开启测出 154ms 假数字（误当生产口径），加标记防再犯。
+    std::printf("[profile-build] SBM_ELLIPSE_PROFILE is ON: single-thread forced, "
+                "not comparable to production timings\n");
+#endif
     cv::Mat gray;
     if (img.channels() == 3) cv::cvtColor(img, gray, cv::COLOR_BGR2GRAY);
     else gray = img;

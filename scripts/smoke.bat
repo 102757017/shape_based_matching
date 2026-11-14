@@ -4,8 +4,10 @@ REM shape_based_matching - smoke test. This is the repo's lightweight guardrail.
 REM It configures, builds, runs the matching demo in non-interactive mode, then
 REM asserts the run finished cleanly, plus a semantic result check (bench based:
 REM default vs fast mode equivalence + scene-shift staleness, see check_result.bat),
-REM a gradient-level bit-exactness check (dx_/dy_, see check_gradients.bat), and
-REM the optional ABI contract check. A CI job can call this single file.
+REM a gradient-level bit-exactness check (dx_/dy_, see check_gradients.bat), an
+REM ellipse-routes regression (threading self-consistency + determinism + golden
+REM signatures, see check_ellipse.bat), and the optional ABI contract check.
+REM A CI job can call this single file.
 REM
 REM configure and build are incremental: a no-op when already up to date, so
 REM re-running is cheap. ASCII-only on purpose, no parentheses in REM comments.
@@ -56,6 +58,14 @@ REM 4.6) gradient-level bit-exactness regression: default vs fast dx_/dy_.
 REM      Catches fusion-chain deviations the pose-level check cannot see.
 echo [SMOKE] running check_gradients (default vs fast dx_/dy_ bit compare)
 call "%SCRIPT_DIR%check_gradients.bat"
+if errorlevel 1 exit /b 1
+
+REM 4.7) ellipse routes regression: threading self-consistency (standard route),
+REM      determinism (AAMED serial + tiled), golden signatures. The AAMED fit
+REM      pipeline amplifies rounding differences, so bit-level guarding matters
+REM      here (see docs\ellipse_compare_report.md section 9).
+echo [SMOKE] running check_ellipse (ellipse routes regression)
+call "%SCRIPT_DIR%check_ellipse.bat"
 if errorlevel 1 exit /b 1
 
 REM 5) optional ABI contract check - no-op when consumer paths are unconfigured
