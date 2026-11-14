@@ -2,6 +2,7 @@
 //
 // 用法:
 //   bench_json --config bench/bench.json [--repeat 10] [--warmup 2] [--out result.png]
+//             [--shift dx dy]
 //
 // JSON 配置(与 MatcherCore 语义对齐, 字段均可省略, 省略用默认值):
 // {
@@ -137,6 +138,7 @@ static Config parseConfig(const std::string& json_text) {
 int main(int argc, char** argv) {
     std::string configPath = "bench/bench.json";
     int repeat = 10, warmup = 2;
+    int shift_x = 0, shift_y = 0;
     std::string outPath;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -145,6 +147,7 @@ int main(int argc, char** argv) {
         else if (a == "--repeat") repeat = std::max(1, std::atoi(next().c_str()));
         else if (a == "--warmup") warmup = std::max(0, std::atoi(next().c_str()));
         else if (a == "--out") outPath = next();
+        else if (a == "--shift") { shift_x = std::atoi(next().c_str()); shift_y = std::atoi(next().c_str()); }
         else { std::cerr << "未知参数 " << a << "\n"; return 1; }
     }
 
@@ -197,6 +200,19 @@ int main(int argc, char** argv) {
 
         // ---------- 3. 场景图 ----------
         cv::Mat scene = imread_gray_or_bgr(cfg.scene);
+        // --shift dx dy: 场景整体平移(整图补 0)。用于 staleness 回归: 同一模板匹配
+        // 平移后的场景, 精修位置应同步平移——若 ICP 场景缓存失效(旧的"数据指针相同=
+        // 内容相同"判据缺陷), 平移帧的精修位置会仍钉在旧位置, 位移断言即失败。
+        if (shift_x != 0 || shift_y != 0) {
+            cv::Mat M = (cv::Mat_<double>(2, 3) << 1, 0, static_cast<double>(shift_x),
+                                                   0, 1, static_cast<double>(shift_y));
+            cv::Mat shifted;
+            // 整数平移走最近邻, 与逐像素搬移等价, 不引入插值误差
+            cv::warpAffine(scene, shifted, M, scene.size(), cv::INTER_NEAREST,
+                           cv::BORDER_CONSTANT, cv::Scalar::all(0));
+            scene = shifted;
+            std::cout << "[bench] 场景平移: (" << shift_x << ", " << shift_y << ")" << std::endl;
+        }
         // 优化配套: 预填充到 64 的倍数。Detector::match 内部会裁剪到 lcm(T)<<levels 的倍数
         // (如金字塔 [4,8,16] 裁到 64 倍数), 若不预填充, 场景右/下边缘会被裁掉导致目标丢失。
         // 零填充区梯度全零, 不产生任何响应, 对结果无副作用。

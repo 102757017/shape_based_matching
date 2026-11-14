@@ -2,7 +2,9 @@
 REM ============================================================================
 REM shape_based_matching - smoke test. This is the repo's lightweight guardrail.
 REM It configures, builds, runs the matching demo in non-interactive mode, then
-REM asserts the run finished cleanly. A CI job can call this single file.
+REM asserts the run finished cleanly, plus a semantic result check (bench based:
+REM default vs fast mode equivalence + scene-shift staleness, see check_result.bat),
+REM plus the optional ABI contract check. A CI job can call this single file.
 REM
 REM configure and build are incremental: a no-op when already up to date, so
 REM re-running is cheap. ASCII-only on purpose, no parentheses in REM comments.
@@ -42,6 +44,12 @@ if not "%RUN_RC%"=="0" (
     type "%TEMP%\sbm_smoke.log"
     exit /b 1
 )
+
+REM 4.5) semantic result check: default vs fast mode equivalence + scene-shift
+REM      staleness regression (bench based, see check_result.bat)
+echo [SMOKE] running check_result (bench mode equivalence + shift staleness)
+call "%SCRIPT_DIR%check_result.bat"
+if errorlevel 1 exit /b 1
 
 REM 5) optional ABI contract check - no-op when consumer paths are unconfigured
 if exist "%SCRIPT_DIR%check_abi.bat" call "%SCRIPT_DIR%check_abi.bat"
