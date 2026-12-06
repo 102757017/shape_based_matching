@@ -250,10 +250,14 @@ const char* sbm_loaded_class_id(void* handle, int index) {
 
 int sbm_base_features(void* handle, const char* class_id, double* out_xy, int max_points) {
     SbmHandle* h = as_handle(handle);
-    if (!h || !class_id || !out_xy) return -1;
+    if (!h || !class_id) return -1;
     try {
         std::vector<std::pair<double, double>> pts = h->core.get_base_template_features(class_id);
-        int n = static_cast<int>(pts.size());
+        const int total = static_cast<int>(pts.size());
+        // out_xy == NULL: 只要数量(界面显示"特征点 N 个"), 不做拷贝、不受 max_points 截断
+        if (!out_xy) return total;
+        int n = total;
+        if (max_points <= 0) return 0;
         if (n > max_points) n = max_points;
         for (int i = 0; i < n; ++i) {
             out_xy[2 * i] = pts[i].first;

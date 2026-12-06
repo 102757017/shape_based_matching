@@ -163,9 +163,11 @@ SBM_API const char* sbm_add_template_class(void* handle,
 SBM_API int         sbm_loaded_class_count(void* handle);
 SBM_API const char* sbm_loaded_class_id(void* handle, int index);
 
-/* 某类别训练时主模板的特征点 (ROI 坐标); 返回写入的点数, 负数为错误码 */
+/* 某类别训练时主模板的特征点 (ROI 坐标); 返回写入的点数, 负数为错误码。
+ * out_xy 传 NULL 表示"只要数量": 此时不做任何拷贝, 直接返回特征点总数
+ * (调用方不必为了显示"特征点 N 个"分配一块能装下全部点的大缓冲)。 */
 SBM_API int sbm_base_features(void* handle, const char* class_id,
-                              double* out_xy, int max_points);
+                              double* out_xy /* 可为 NULL */, int max_points);
 
 /* ============================ 阈值自动探测 ============================ */
 /* 按训练图自身的梯度分布给出 weak_thresh / strong_thresh 的建议值。

@@ -273,101 +273,43 @@ void hysteresisGradient(Mat &magnitude, Mat &quantized_angle,
 void ColorGradientPyramid::quantizedOrientations(const Mat &src, Mat &magnitude,
                                   Mat &angle, Mat& angle_ori, float threshold)
 {
+    // ⚠️ 训练侧与匹配侧必须同口径(2026-12-06 修复"同图自匹配只有 76.5 分"):
+    // 匹配侧 fusion 链的第一步固定是 BGR2GRAY_8UC3_8U(见 appendPrefixNodes), 场景端永远
+    // 只看灰度梯度; 而这里原来对 3 通道走"逐通道 Sobel, 取幅值最大通道的梯度方向"。
+    // 两者解算出的方向不是同一套, 训练出来的特征点在灰度场景里根本复现不了 —— 用现场
+    // 模板(带识别区掩膜、weak40/strong80)实测, 同一张图自匹配只有:
+    //   近灰度图 98.98 / 强彩色图 76.67 / 通道错位图 66.98  (正常应接近 100)。
+    // 现在先把多通道压成灰度, 训练与匹配走同一条单通道梯度路径; 上面三例变为
+    //   100.00 / 99.11 / 99.14。
+    // 注意: 1 通道输入的数值与原实现逐位一致(原 1 通道分支原样保留), 只有彩色训练图
+    // 的结果会变(变好); 灰度训练图的用户无感。
+    Mat gray_src;
+    const Mat* gray_ptr = &src;
+    if (src.channels() == 3){
+        cvtColor(src, gray_src, COLOR_BGR2GRAY);
+        gray_ptr = &gray_src;
+    }else if (src.channels() == 4){
+        cvtColor(src, gray_src, COLOR_BGRA2GRAY);
+        gray_ptr = &gray_src;
+    }
+    const Mat &gray = *gray_ptr;
+
     Mat smoothed;
-    // Compute horizontal and vertical image derivatives on all color channels separately
     static const int KERNEL_SIZE = 7;
     // For some reason cvSmooth/cv::GaussianBlur, cvSobel/cv::Sobel have different defaults for border handling...
-    GaussianBlur(src, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+    GaussianBlur(gray, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
 
-    if(src.channels() == 1){
-        Mat sobel_dx, sobel_dy, sobel_ag;
-        Sobel(smoothed, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
-        Sobel(smoothed, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
-        magnitude = sobel_dx.mul(sobel_dx) + sobel_dy.mul(sobel_dy);
-        phase(sobel_dx, sobel_dy, sobel_ag, true);
-        hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold);
-        angle_ori = sobel_ag;
+    Mat sobel_dx, sobel_dy, sobel_ag;
+    Sobel(smoothed, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
+    Sobel(smoothed, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
+    magnitude = sobel_dx.mul(sobel_dx) + sobel_dy.mul(sobel_dy);
+    phase(sobel_dx, sobel_dy, sobel_ag, true);
+    hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold);
+    angle_ori = sobel_ag;
 
-        if(!has_pydown){
-            dx_ = sobel_dx;
-            dy_ = sobel_dy;
-        }
-
-    }else{
-
-        magnitude.create(src.size(), CV_32F);
-
-        // Allocate temporary buffers
-        Size size = src.size();
-        Mat sobel_3dx;              // per-channel horizontal derivative
-        Mat sobel_3dy;              // per-channel vertical derivative
-        Mat sobel_dx(size, CV_32F); // maximum horizontal derivative
-        Mat sobel_dy(size, CV_32F); // maximum vertical derivative
-        Mat sobel_ag;               // final gradient orientation (unquantized)
-
-        Sobel(smoothed, sobel_3dx, CV_16S, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
-        Sobel(smoothed, sobel_3dy, CV_16S, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
-
-        short *ptrx = (short *)sobel_3dx.data;
-        short *ptry = (short *)sobel_3dy.data;
-        float *ptr0x = (float *)sobel_dx.data;
-        float *ptr0y = (float *)sobel_dy.data;
-        float *ptrmg = (float *)magnitude.data;
-
-        const int length1 = static_cast<const int>(sobel_3dx.step1());
-        const int length2 = static_cast<const int>(sobel_3dy.step1());
-        const int length3 = static_cast<const int>(sobel_dx.step1());
-        const int length4 = static_cast<const int>(sobel_dy.step1());
-        const int length5 = static_cast<const int>(magnitude.step1());
-        const int length0 = sobel_3dy.cols * 3;
-
-        for (int r = 0; r < sobel_3dy.rows; ++r)
-        {
-            int ind = 0;
-
-            for (int i = 0; i < length0; i += 3)
-            {
-                // Use the gradient orientation of the channel whose magnitude is largest
-                int mag1 = ptrx[i + 0] * ptrx[i + 0] + ptry[i + 0] * ptry[i + 0];
-                int mag2 = ptrx[i + 1] * ptrx[i + 1] + ptry[i + 1] * ptry[i + 1];
-                int mag3 = ptrx[i + 2] * ptrx[i + 2] + ptry[i + 2] * ptry[i + 2];
-
-                if (mag1 >= mag2 && mag1 >= mag3)
-                {
-                    ptr0x[ind] = ptrx[i];
-                    ptr0y[ind] = ptry[i];
-                    ptrmg[ind] = (float)mag1;
-                }
-                else if (mag2 >= mag1 && mag2 >= mag3)
-                {
-                    ptr0x[ind] = ptrx[i + 1];
-                    ptr0y[ind] = ptry[i + 1];
-                    ptrmg[ind] = (float)mag2;
-                }
-                else
-                {
-                    ptr0x[ind] = ptrx[i + 2];
-                    ptr0y[ind] = ptry[i + 2];
-                    ptrmg[ind] = (float)mag3;
-                }
-                ++ind;
-            }
-            ptrx += length1;
-            ptry += length2;
-            ptr0x += length3;
-            ptr0y += length4;
-            ptrmg += length5;
-        }
-
-        // Calculate the final gradient orientations
-        phase(sobel_dx, sobel_dy, sobel_ag, true);
-        hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold);
-        angle_ori = sobel_ag;
-
-        if(!has_pydown){
-            dx_ = sobel_dx;
-            dy_ = sobel_dy;
-        }
+    if(!has_pydown){
+        dx_ = sobel_dx;
+        dy_ = sobel_dy;
     }
 }
 
