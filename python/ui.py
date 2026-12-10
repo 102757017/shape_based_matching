@@ -3,6 +3,8 @@
 import numpy as np
 import sys
 import os
+import json
+import hashlib
 import time
 import cv2
 import traceback
@@ -32,6 +34,54 @@ def excepthook(exc_type, exc_value, exc_tb):
     sys.exit(1)
 
 sys.excepthook = excepthook
+
+# 匹配极性校验（口径与 C# 工具 PolarityCheck 一致）：内核把梯度按 180° 折叠，
+# 天生极性无关；这里在命中后把模板梯度搬到场景逐点比方向，钝角占多数就剔除。
+POLARITY_MIN_AGREEMENT = 0.5
+POLARITY_MIN_GRADIENT = 30.0
+POLARITY_MIN_VOTES = 8
+POLARITY_BBOX_MARGIN = 4
+
+
+def template_fingerprint(params, roi, image, positive_mask, negative_mask, exclusion_zones):
+    """训练指纹：参数 + ROI + 训练图尺寸 + 掩码 + 排除区，任一变化都需要重训。"""
+    def mask_digest(mask):
+        return hashlib.md5(np.ascontiguousarray(mask).tobytes()).hexdigest() if mask is not None else "-"
+    parts = [
+        json.dumps(params or {}, sort_keys=True, default=str),
+        str(tuple(roi) if roi else None),
+        ("%dx%dx%d" % image.shape[:3]) if (image is not None and image.ndim >= 3)
+        else ("none" if image is None else "%dx%d" % image.shape[:2]),
+        mask_digest(positive_mask), mask_digest(negative_mask),
+        json.dumps(exclusion_zones or [], sort_keys=True, default=str),
+    ]
+    return "|".join(parts)
+
+
+def build_gradient_field(image):
+    """灰度/BGR -> (gx, gy)，5x5 高斯 + Sobel 3x3，边界复制。"""
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+    blur = cv2.GaussianBlur(gray, (5, 5), 0, borderType=cv2.BORDER_REPLICATE)
+    gx = cv2.Sobel(blur, cv2.CV_32F, 1, 0, ksize=3, scale=1, delta=0, borderType=cv2.BORDER_REPLICATE)
+    gy = cv2.Sobel(blur, cv2.CV_32F, 0, 1, ksize=3, scale=1, delta=0, borderType=cv2.BORDER_REPLICATE)
+    return gx, gy
+
+
+def sample_gradient(gx, gy, x, y):
+    """双线性采样；落在图外 2px 以内夹到边界，再远返回 None。"""
+    h, w = gx.shape[:2]
+    if x < -2.0 or y < -2.0 or x > w + 1.0 or y > h + 1.0:
+        return None
+    cx = min(max(0.0, float(x)), w - 1.0)
+    cy = min(max(0.0, float(y)), h - 1.0)
+    x0, y0 = int(np.floor(cx)), int(np.floor(cy))
+    x1, y1 = min(x0 + 1, w - 1), min(y0 + 1, h - 1)
+    fx, fy = cx - x0, cy - y0
+    def interp(m):
+        return ((m[y0, x0] * (1 - fx) + m[y0, x1] * fx) * (1 - fy)
+                + (m[y1, x0] * (1 - fx) + m[y1, x1] * fx) * fy)
+    return float(interp(gx)), float(interp(gy))
+
 
 class ZoomableROIImageLabel(QLabel):
     def __init__(self, parent=None):
@@ -292,6 +342,11 @@ class TemplateMatchingApp(QMainWindow):
         self.match_base_image = None # 叠加前的原始测试图, 用于表格选中时重绘高亮
         self.highlight_index = -1   # 表格中被选中、需要在图上高亮的结果下标
         self.class_color_map = {}
+        # 模板管理器条目: [{'class_id', 'path', 'train_params', 'roi', 'train_image'}]
+        # class_id -> path 的映射用于"删除单个类别"时 clear + 重装其余类别
+        self.template_entries = []
+        self.template_paths = {}
+        self.template_gradients = {}   # class_id -> (gx, gy)，极性校验用
         self.timer = QTimer(self); self.timer.timeout.connect(self.update_runtime); self.start_time = None
         self.init_ui()
 
@@ -323,7 +378,7 @@ class TemplateMatchingApp(QMainWindow):
         right_layout.addWidget(self.create_results_table())
         parent_layout.addWidget(right_widget)
 
-    RESULTS_TABLE_HEADERS = ["#", "类别", "得分", "中心X", "中心Y", "角度(°)", "模板ID", "特征点", "ICP内点率", "重叠度"]
+    RESULTS_TABLE_HEADERS = ["#", "类别", "得分", "中心X", "中心Y", "角度(°)", "尺度", "模板ID", "特征点", "ICP内点率", "重叠度"]
 
     def create_results_table(self):
         self.results_table = QTableWidget(0, len(self.RESULTS_TABLE_HEADERS))
@@ -425,6 +480,7 @@ class TemplateMatchingApp(QMainWindow):
         self.create_strong_thresh = QDoubleSpinBox(); self.create_strong_thresh.setRange(0.0, 255.0); self.create_strong_thresh.setValue(60.0); self.create_strong_thresh.setSingleStep(1.0)
         self.create_strong_thresh.setToolTip("训练侧阈值: 只决定训练图上哪些点成为模板特征点; 不参与场景响应图")
         self.pyramid_levels_input = QLineEdit("4,8"); self.pyramid_levels_input.setPlaceholderText("每层位移容差T(>=4), 逗号分隔, 例如: 4,8")
+        self.pyramid_levels_input.setToolTip("金字塔每层的位移容差 T，逗号分隔（默认 4,8）。\n每层不得小于 4，最多 8 层；改后需重新训练模板才会生效。")
         create_layout.addRow("类别名称 (Class ID):", self.class_id_input)
         create_layout.addRow("起始角度:", self.create_angle_start); create_layout.addRow("扩展角度:", self.create_angle_extent)
         create_layout.addRow("角度步长:", self.create_angle_step); create_layout.addRow("起始尺度:", self.create_scale_start)
@@ -455,13 +511,28 @@ class TemplateMatchingApp(QMainWindow):
         # 多选模式: 选中项作为类别过滤, 全不选 = 匹配所有已加载类别
         self.template_list_widget.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
         self.template_list_widget.setToolTip("按住Ctrl多选, 匹配时只匹配选中的类别;\n一个都不选 = 匹配全部已加载类别")
+        self.template_list_widget.itemSelectionChanged.connect(self.on_template_selection_changed)
         template_layout.addWidget(QLabel("已加载的模板类别 (选中项=类别过滤, 不选=全部):"))
         template_layout.addWidget(self.template_list_widget)
+        self.template_info_label = QLabel("未选择模板")
+        self.template_info_label.setWordWrap(True)
+        self.template_info_label.setStyleSheet("color: #555;")
+        template_layout.addWidget(self.template_info_label)
         btn_layout = QHBoxLayout()
-        self.btn_add_template = QPushButton("添加模板类别"); self.btn_add_template.clicked.connect(self.add_template_class)
-        self.btn_clear_templates = QPushButton("清空所有模板"); self.btn_clear_templates.clicked.connect(self.clear_all_templates)
-        btn_layout.addWidget(self.btn_add_template); btn_layout.addWidget(self.btn_clear_templates)
-        template_layout.addLayout(btn_layout)
+        self.btn_add_template = QPushButton("添加模板文件"); self.btn_add_template.clicked.connect(self.add_template_class)
+        self.btn_load_template_dir = QPushButton("载入模板目录"); self.btn_load_template_dir.clicked.connect(self.load_template_dir)
+        btn_layout.addWidget(self.btn_add_template); btn_layout.addWidget(self.btn_load_template_dir)
+        btn_layout2 = QHBoxLayout()
+        self.btn_delete_template = QPushButton("删除选中"); self.btn_delete_template.clicked.connect(self.delete_selected_templates)
+        self.btn_move_up = QPushButton("上移"); self.btn_move_up.clicked.connect(lambda: self.move_template(-1))
+        self.btn_move_down = QPushButton("下移"); self.btn_move_down.clicked.connect(lambda: self.move_template(1))
+        self.btn_reuse_params = QPushButton("参数回填"); self.btn_reuse_params.clicked.connect(self.reuse_selected_template_params)
+        self.btn_apply_params = QPushButton("参数应用到选中"); self.btn_apply_params.clicked.connect(self.apply_params_to_selected)
+        self.btn_clear_templates = QPushButton("清空所有"); self.btn_clear_templates.clicked.connect(self.clear_all_templates)
+        btn_layout2.addWidget(self.btn_delete_template); btn_layout2.addWidget(self.btn_move_up)
+        btn_layout2.addWidget(self.btn_move_down); btn_layout2.addWidget(self.btn_reuse_params)
+        btn_layout2.addWidget(self.btn_apply_params); btn_layout2.addWidget(self.btn_clear_templates)
+        template_layout.addLayout(btn_layout); template_layout.addLayout(btn_layout2)
         layout.addWidget(template_group)
         img_source_group = QGroupBox("2. 图像源"); img_source_layout = QVBoxLayout(img_source_group)
         self.btn_load_test_img = QPushButton("加载测试图"); self.btn_load_test_img.clicked.connect(lambda: self.load_image('test'))
@@ -490,7 +561,124 @@ class TemplateMatchingApp(QMainWindow):
         search_layout.addRow("重叠度上限:", self.max_overlap_spinbox)
         search_layout.addRow(self.enable_nms_checkbox); search_layout.addRow("NMS 阈值:", self.nms_threshold_spinbox)
         search_layout.addRow(self.enable_icp_checkbox); search_layout.addRow("精修内点率下限:", self.min_fitness_spinbox)
+        self.polarity_checkbox = QCheckBox("考虑极性 (剔除边缘走向相反的命中)")
+        self.polarity_checkbox.setToolTip(
+            "内核按 180° 折叠梯度方向，天生区分不了亮底暗物/暗底亮物。\n"
+            "开启后在命中后校验模板与场景的边缘走向，剔除极性相反的候选；不需要重训模板。")
+        search_layout.addRow(self.polarity_checkbox)
+        self.result_font_size = QDoubleSpinBox(); self.result_font_size.setRange(0.3, 2.0)
+        self.result_font_size.setValue(0.5); self.result_font_size.setSingleStep(0.1)
+        self.result_font_size.setToolTip("结果图上类别/得分标注的字号 (类似 C# 工具的「显示字号」)")
+        search_layout.addRow("结果标注字号:", self.result_font_size)
         layout.addWidget(search_group); layout.addStretch(); return tab
+
+    def _add_template_path(self, path, train_params=None, roi=None, train_image=None,
+                           positive_mask=None, negative_mask=None, exclusion_zones=None):
+        """把一个模板 yaml 加入句柄与管理器, 返回 class_id; 重复类别直接复用已有条目。"""
+        class_id, _ = self.matcher.add_template_class(path)
+        if class_id in self.template_paths:
+            # 同名类别重新训练: 指纹/路径/训练图用新产物覆盖，而不是留着旧条目
+            if train_params is not None and train_image is not None:
+                fp = template_fingerprint(train_params, roi, train_image,
+                                          positive_mask, negative_mask, exclusion_zones)
+                entry = next(e for e in self.template_entries if e['class_id'] == class_id)
+                entry.update({
+                    'path': path, 'train_params': dict(train_params),
+                    'roi': tuple(roi) if roi else None, 'train_image': train_image.copy(),
+                    'positive_mask': None if positive_mask is None else positive_mask.copy(),
+                    'negative_mask': None if negative_mask is None else negative_mask.copy(),
+                    'exclusion_zones': list(exclusion_zones or []),
+                    'fingerprint': fp, 'loaded_fingerprint': fp, 'needs_retrain': False,
+                })
+                self.template_paths[class_id] = path
+                self.template_gradients.pop(class_id, None)
+            return class_id
+        self.template_paths[class_id] = path
+        fp = template_fingerprint(train_params, roi, train_image,
+                                  positive_mask, negative_mask, exclusion_zones)
+        self.template_entries.append({
+            'class_id': class_id, 'path': path,
+            'train_params': dict(train_params) if train_params else None,
+            'roi': tuple(roi) if roi else None,
+            'train_image': None if train_image is None else train_image.copy(),
+            'positive_mask': None if positive_mask is None else positive_mask.copy(),
+            'negative_mask': None if negative_mask is None else negative_mask.copy(),
+            'exclusion_zones': list(exclusion_zones or []),
+            'fingerprint': fp, 'loaded_fingerprint': fp, 'needs_retrain': False,
+        })
+        self.template_list_widget.addItem(class_id)
+        return class_id
+
+    def _template_info(self, class_id):
+        """从模板的 info.json 读回训练参数, 供选中条目时回显。"""
+        path = self.template_paths.get(class_id)
+        if not path: return None
+        info_path = os.path.splitext(path)[0] + ".info.json"
+        if not os.path.exists(info_path): return None
+        try:
+            with open(info_path, "r", encoding="utf-8") as f:
+                return json.load(f).get("training_params")
+        except Exception:
+            return None
+
+    def _push_entry_params(self, class_id, switch_tab=False):
+        """把某条模板自己的训练参数/训练图铺到训练面板 (选中行即切换编辑对象)。"""
+        entry = next((e for e in self.template_entries if e['class_id'] == class_id), None)
+        params = (entry or {}).get('train_params') or self._template_info(class_id) or {}
+        mapping = {
+            'feature_num': self.create_feature_num, 'weak_thresh': self.create_weak_thresh,
+            'strong_thresh': self.create_strong_thresh, 'angle_start': self.create_angle_start,
+            'angle_extent': self.create_angle_extent, 'angle_step': self.create_angle_step,
+            'scale_start': self.create_scale_start, 'scale_end': self.create_scale_end,
+            'scale_step': self.create_scale_step,
+        }
+        for key, widget in mapping.items():
+            if key in params:
+                widget.setValue(float(params[key]))
+        if 'pyramid_levels' in params:
+            levels = params['pyramid_levels']
+            text = ",".join(str(int(v)) for v in levels) if isinstance(levels, (list, tuple)) else str(levels)
+            self.pyramid_levels_input.setText(text)
+        self.class_id_input.setText(class_id)
+        if entry and entry['train_image'] is not None:
+            self.train_image = entry['train_image'].copy()
+            self.original_image_for_display = self.train_image.copy()
+            self.current_cv_image = self.train_image.copy()
+            if entry['roi']: self.roi_rect = QRect(*entry['roi'])
+            self.display_image(self.current_cv_image)
+        if switch_tab:
+            self.tabs.setCurrentWidget(self.train_tab)
+
+    def on_template_selection_changed(self):
+        items = self.template_list_widget.selectedItems()
+        if not items:
+            self.template_info_label.setText("未选择模板 (匹配全部类别)")
+            return
+        class_id = items[0].text()
+        self._push_entry_params(class_id)
+        entry = next((e for e in self.template_entries if e['class_id'] == class_id), None)
+        params = (entry or {}).get('train_params') or self._template_info(class_id) or {}
+        parts = [f"类别: {class_id}"]
+        if entry and entry['roi']: parts.append(f"ROI: {entry['roi']}")
+        if params:
+            parts.append("训练参数: " + " ".join(
+                f"{k}={v}" for k, v in params.items() if k in
+                ('pyramid_levels', 'weak_thresh', 'strong_thresh', 'feature_num',
+                 'angle_start', 'angle_extent', 'angle_step', 'scale_start', 'scale_end', 'scale_step')))
+        else:
+            parts.append("(无 info.json 参数记录)")
+        if entry and entry.get('needs_retrain'):
+            parts.append("参数已改，运行前将自动重训")
+        self.template_info_label.setText("\n".join(parts))
+
+    def reuse_selected_template_params(self):
+        """按钮入口：切到训练面板并回填选中模板的参数。"""
+        items = self.template_list_widget.selectedItems()
+        if not items:
+            self.update_status("请先选择一个模板类别", "fail"); return
+        class_id = items[0].text()
+        self._push_entry_params(class_id, switch_tab=True)
+        self.update_status(f"已回填模板 '{class_id}' 的训练参数", "success")
 
     def add_template_class(self):
         # 同时接受 yaml (检测器模板) 与 json (模板信息文件), matcher 内部会自动补齐另一份
@@ -500,19 +688,136 @@ class TemplateMatchingApp(QMainWindow):
         for file_path in file_paths:
             self.update_status(f"正在添加 {os.path.basename(file_path)}...", "running")
             try:
-                class_id, _ = self.matcher.add_template_class(file_path)
-                if not self.template_list_widget.findItems(class_id, Qt.MatchFlag.MatchExactly):
-                    self.template_list_widget.addItem(class_id)
+                class_id = self._add_template_path(file_path)
                 self.update_status(f"模板类别 '{class_id}' 添加成功", "success")
             except Exception as e:
                 self.update_status(f"添加失败: {e}", "fail"); traceback.print_exc()
 
+    def load_template_dir(self):
+        """对齐 C# 的「载入模板目录」: 目录里每个 yaml 作为一个类别加载。"""
+        directory = QFileDialog.getExistingDirectory(self, "选择模板目录 (含 *.yaml 与同名 info.json)")
+        if not directory: return
+        added = []
+        for name in sorted(os.listdir(directory)):
+            if not name.lower().endswith(".yaml"): continue
+            yaml_path = os.path.join(directory, name)
+            info_path = os.path.splitext(yaml_path)[0] + ".info.json"
+            if not os.path.exists(info_path):
+                self.update_status(f"跳过 {name}: 缺少同名 info.json", "fail"); continue
+            try:
+                added.append(self._add_template_path(yaml_path))
+            except Exception as e:
+                self.update_status(f"载入 {name} 失败: {e}", "fail"); traceback.print_exc()
+        if added:
+            self.update_status(f"已从目录载入 {len(added)} 个模板类别", "success")
+
+    def delete_selected_templates(self):
+        """删除单个类别: 内核只有整表清空, 所以 clear 后按剩余 yaml 重新加载。"""
+        ids = [item.text() for item in self.template_list_widget.selectedItems()]
+        if not ids:
+            self.update_status("请先在模板列表中选择要删除的类别", "fail"); return
+        remain = [e for e in self.template_entries if e['class_id'] not in ids]
+        self.matcher.clear()
+        self.class_color_map.clear()
+        self.template_gradients.clear()
+        # 保留其余条目的逐模板参数/训练图，只重建句柄与列表
+        self.template_entries = remain
+        self.template_paths = {e['class_id']: e['path'] for e in remain}
+        self.template_list_widget.clear()
+        for entry in remain:
+            try:
+                self.matcher.add_template_class(entry['path'])
+                self.template_list_widget.addItem(entry['class_id'])
+            except Exception as e:
+                self.update_status(f"重新加载 {entry['class_id']} 失败: {e}", "fail"); traceback.print_exc()
+        self.clear_results_table()
+        self.update_status(f"已删除 {len(ids)} 个模板类别", "success")
+
+    def move_template(self, delta):
+        """只调整列表顺序 (展示与类别过滤次序), 不动磁盘与句柄。"""
+        row = self.template_list_widget.currentRow()
+        target = row + delta
+        if row < 0 or target < 0 or target >= self.template_list_widget.count(): return
+        item = self.template_list_widget.takeItem(row)
+        self.template_list_widget.insertItem(target, item)
+        entry = self.template_entries.pop(row)
+        self.template_entries.insert(target, entry)
+        self.template_list_widget.setCurrentRow(target)
+
     def clear_all_templates(self):
         self.matcher.clear()
         self.template_list_widget.clear()
+        self.template_entries = []
+        self.template_paths = {}
         self.class_color_map.clear()
+        self.template_gradients.clear()
+        self.template_info_label.setText("未选择模板 (匹配全部类别)")
         self.clear_results_table()
         self.update_status("所有模板已清空", "success")
+
+    # ---------------- 匹配极性（命中后校验，口径同 C# PolarityCheck） ----------------
+
+    def template_gradient(self, class_id):
+        """按类别的 <name>.jpg 取模板 ROI 梯度场；取不到返回 None（该类别降级为不校验）。"""
+        if class_id in self.template_gradients:
+            return self.template_gradients[class_id]
+        path = self.template_paths.get(class_id)
+        if not path: return None
+        jpg = os.path.splitext(path)[0] + ".jpg"
+        if not os.path.exists(jpg): return None
+        img = cv2.imdecode(np.fromfile(jpg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        field = None if img is None else build_gradient_field(img)
+        self.template_gradients[class_id] = field
+        return field
+
+    def polarity_agreement(self, scene, class_id, match):
+        """模板梯度按命中框搬到场景，逐特征点比方向；钝角占多数返回 <0.5。"""
+        tpl = self.template_gradient(class_id)
+        boxes = match.get('refined_box_points') or []
+        features = match.get('matched_features') or []
+        if tpl is None or len(boxes) < 4 or not features:
+            return 1.0
+        tgx, tgy = tpl
+        th, tw = tgx.shape
+        pts = np.asarray(boxes[:4], dtype=np.float32)
+        src = np.array([[0, 0], [tw, 0], [0, th]], dtype=np.float32)
+        forward = cv2.getAffineTransform(src, pts[[0, 1, 3]])
+        inverse = cv2.invertAffineTransform(forward)
+        a00, a01, _ = forward[0]
+        a10, a11, _ = forward[1]
+        scale = float(np.hypot(a00, a01))
+        if abs(a00 * a11 - a01 * a10) < 1e-9 or scale < 1e-9:
+            return 1.0
+        x0 = max(0, int(np.floor(pts[:, 0].min())) - POLARITY_BBOX_MARGIN)
+        y0 = max(0, int(np.floor(pts[:, 1].min())) - POLARITY_BBOX_MARGIN)
+        x1 = min(scene.shape[1], int(np.ceil(pts[:, 0].max())) + POLARITY_BBOX_MARGIN)
+        y1 = min(scene.shape[0], int(np.ceil(pts[:, 1].max())) + POLARITY_BBOX_MARGIN)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            return 1.0
+        sgx, sgy = build_gradient_field(scene[y0:y1, x0:x1])
+        votes = agree = 0
+        for p in features:
+            px, py = float(p[0]), float(p[1])
+            tx = inverse[0, 0] * px + inverse[0, 1] * py + inverse[0, 2]
+            ty = inverse[1, 0] * px + inverse[1, 1] * py + inverse[1, 2]
+            t = sample_gradient(tgx, tgy, tx, ty)
+            s = sample_gradient(sgx, sgy, px - x0, py - y0)
+            if t is None or s is None: continue
+            if np.hypot(*t) < POLARITY_MIN_GRADIENT or np.hypot(*s) < POLARITY_MIN_GRADIENT:
+                continue
+            ex = (a00 * t[0] + a01 * t[1]) / scale
+            ey = (a10 * t[0] + a11 * t[1]) / scale
+            votes += 1
+            if ex * s[0] + ey * s[1] > 0: agree += 1
+        return (agree / votes) if votes >= POLARITY_MIN_VOTES else 1.0
+
+    def filter_by_polarity(self, results, scene):
+        kept = []
+        for m in results:
+            agreement = self.polarity_agreement(scene, m.get('class_id', ''), m)
+            m['polarity_agreement'] = agreement
+            if agreement >= POLARITY_MIN_AGREEMENT: kept.append(m)
+        return kept
 
     # ---------------- 匹配结果表格 ----------------
 
@@ -553,6 +858,7 @@ class TemplateMatchingApp(QMainWindow):
                 f"{float(m.get('refined_x', 0.0)):.1f}",
                 f"{float(m.get('refined_y', 0.0)):.1f}",
                 f"{float(m.get('refined_angle', 0.0)):.1f}",
+                f"{float(m.get('scale', 1.0)) * float(m.get('refined_scale', 1.0)):.3f}",
                 str(m.get('template_id', '')),
                 str(len(m.get('matched_features', []))),
                 fit_text,
@@ -568,7 +874,7 @@ class TemplateMatchingApp(QMainWindow):
                         elif float(text) >= 50.0: item.setForeground(QColor(190, 120, 0))
                         else: item.setForeground(QColor(200, 0, 0))
                     except ValueError: pass
-                if col == 8 and fit_text != "--":  # ICP 内点率偏低标红
+                if col == 9 and fit_text != "--":  # ICP 内点率偏低标红
                     try:
                         if float(fit_text) < 0.5: item.setForeground(QColor(200, 0, 0))
                     except ValueError: pass
@@ -597,7 +903,8 @@ class TemplateMatchingApp(QMainWindow):
         if self.match_base_image is None or not self.match_results: return
         overlay = self.draw_multiclass_results(
             self.match_base_image, self.match_results,
-            self.search_num_matches.value(), highlight_index=self.highlight_index
+            self.search_num_matches.value(), highlight_index=self.highlight_index,
+            font_scale=self.result_font_size.value()
         )
         self.current_cv_image = overlay
         self.display_image(overlay)
@@ -621,6 +928,7 @@ class TemplateMatchingApp(QMainWindow):
     def match_template(self):
         if self.test_image is None: self.update_status("请先加载测试图", "fail"); return
         if not self.matcher.get_loaded_class_ids(): self.update_status("请先添加模板类别", "fail"); return
+        self.ensure_templates_ready()
         self.update_status("开始匹配...", "running"); self.start_timer()
         try:
             # 类别过滤: 取模板列表中选中的项; 一个都不选 = 匹配全部已加载类别
@@ -631,22 +939,27 @@ class TemplateMatchingApp(QMainWindow):
                 match_mask = np.zeros(self.test_image.shape[:2], np.uint8)
                 mx, my, mw, mh = self.match_roi_rect.getRect()
                 match_mask[max(0, my):my+mh, max(0, mx):mx+mw] = 255
-            # 其余过滤参数全部对应 MatchParams, 在 C++ 侧一次完成:
-            #   max_matches 截断数量 / use_refine ICP开关 / min_fitness 内点率下限
-            #   max_overlap 重叠度上限 / masks 场景有效区域 / fill_overlap 是否计算重叠度
+            # 极性校验在命中后做：先多要几倍候选，避免极性相反的命中挤掉正确目标，
+            # 校验完再截断回"最大匹配数量"（与 C# 工具同一策略）。
+            want = self.search_num_matches.value()
+            request = min(500, max(want, want * 4 + 4)) if self.polarity_checkbox.isChecked() else want
             results = self.matcher.match(
                 self.test_image, float(self.search_score.value()),
                 selected_classes if selected_classes else None,
                 self.enable_nms_checkbox.isChecked(), self.nms_threshold_spinbox.value(),
-                max_matches=self.search_num_matches.value(),
+                max_matches=request,
                 use_refine=self.enable_icp_checkbox.isChecked(),
                 min_fitness=self.min_fitness_spinbox.value(),
                 max_overlap=self.max_overlap_spinbox.value(),
                 masks=match_mask
             )
+            if self.polarity_checkbox.isChecked():
+                results = self.filter_by_polarity(results, self.test_image)[:want]
             #pprint.pprint(results)
             # 先记录原始测试图, 再把结果同时画到预览图并填进下方表格 (数据同源)
-            display_img = self.draw_multiclass_results(self.test_image, results, self.search_num_matches.value())
+            display_img = self.draw_multiclass_results(self.test_image, results,
+                                                       self.search_num_matches.value(),
+                                                       font_scale=self.result_font_size.value())
             self.current_cv_image = display_img; self.display_image(self.current_cv_image)
             self.populate_results_table(results)
             if results: self.update_status(f"匹配完成, 找到 {len(results)} 个目标", "success")
@@ -661,7 +974,7 @@ class TemplateMatchingApp(QMainWindow):
         return self.class_color_map[class_id]
 
     def draw_multiclass_results(self, image: np.ndarray, results: List[Dict], max_matches_to_draw: int,
-                                highlight_index: int = -1) -> np.ndarray:
+                                highlight_index: int = -1, font_scale: float = 0.5) -> np.ndarray:
         display_img = image.copy()
         if len(display_img.shape) == 2:
             display_img = cv2.cvtColor(display_img, cv2.COLOR_GRAY2BGR)
@@ -696,7 +1009,10 @@ class TemplateMatchingApp(QMainWindow):
             fit_text = f"F:{fitness:.2f}" if icp_refined and fitness >= 0 else "F:--"
             label_text = f"{class_id} | {score:.1f} | A:{angle:.1f} | {fit_text} | ({int(center_x)},{int(center_y)})"
             cv2.putText(display_img, label_text, (text_pos[0], text_pos[1] - 10),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.5, color, 2)
+                        cv2.FONT_HERSHEY_SIMPLEX, font_scale, color, 2)
+            # 中心十字 (与 C# 工具一致: 框指出姿态, 十字指出定位中心)
+            cv2.drawMarker(display_img, (int(center_x), int(center_y)), color,
+                           cv2.MARKER_CROSS, max(6, int(12 * font_scale * 2)), 2)
             
             # 绘制特征点（红色圆点）
             if 'matched_features' in match:
@@ -710,11 +1026,15 @@ class TemplateMatchingApp(QMainWindow):
         """解析金字塔容差输入。当前接口中该参数是每层的位移容差 T (像素), 每层至少为 4。"""
         text = line_edit_widget.text()
         if not text: raise ValueError("金字塔容差不能为空。")
-        try: levels = [int(part.strip()) for part in text.split(',')]
-        except ValueError: raise ValueError("金字塔容差格式错误，应为逗号分隔的整数 (例如: 4,8)。")
+        try:
+            levels = [int(part.strip()) for part in text.replace('，', ',').replace(' ', ',').split(',') if part.strip()]
+        except ValueError:
+            raise ValueError("金字塔容差格式错误，应为逗号分隔的整数 (例如: 4,8)。")
+        if not levels:
+            raise ValueError("金字塔容差不能为空。")
         if any(l < 4 for l in levels):
             raise ValueError("金字塔每层的位移容差 T 不能小于 4 (例如: 4,8)。")
-        return levels
+        return levels[:8]   # 与 C# 工具一致: 内核最多 8 层
 
     def load_image(self, mode):
         file_path, _ = QFileDialog.getOpenFileName(self, "选择图像文件", "", "Image Files (*.png *.jpg *.jpeg *.bmp)")
@@ -933,6 +1253,71 @@ class TemplateMatchingApp(QMainWindow):
         v.addWidget(box)
         dlg.exec()
 
+    def collect_train_params(self):
+        """训练面板当前值 -> 参数字典 (模板条目独立持有, 改动只影响选中条目)。"""
+        return {
+            'pyramid_levels': self._parse_pyramid_levels(self.pyramid_levels_input),
+            'feature_num': self.create_feature_num.value(), 'weak_thresh': self.create_weak_thresh.value(),
+            'strong_thresh': self.create_strong_thresh.value(), 'angle_start': self.create_angle_start.value(),
+            'angle_extent': self.create_angle_extent.value(), 'angle_step': self.create_angle_step.value(),
+            'scale_start': self.create_scale_start.value(), 'scale_end': self.create_scale_end.value(),
+            'scale_step': self.create_scale_step.value(),
+        }
+
+    def apply_params_to_selected(self):
+        """把训练面板参数提交给选中条目；指纹变了就在下次运行时自动重训。"""
+        items = self.template_list_widget.selectedItems()
+        if not items:
+            self.update_status("请先选择一个模板类别", "fail"); return
+        class_id = items[0].text()
+        entry = next((e for e in self.template_entries if e['class_id'] == class_id), None)
+        if entry is None:
+            self.update_status("该类别是从文件载入的，没有会话内训练图，无法逐条改参重训", "fail"); return
+        try:
+            params = self.collect_train_params()
+        except ValueError as e:
+            self.update_status(f"参数不合法: {e}", "fail"); return
+        roi = self.roi_rect.getRect() if self.roi_rect and not self.roi_rect.isNull() else entry['roi']
+        fp = template_fingerprint(params, roi, entry['train_image'],
+                                  self.positive_mask, self.negative_mask, self.exclusion_zones)
+        entry.update({
+            'train_params': params, 'roi': roi, 'fingerprint': fp,
+            'positive_mask': None if self.positive_mask is None else self.positive_mask.copy(),
+            'negative_mask': None if self.negative_mask is None else self.negative_mask.copy(),
+            'exclusion_zones': list(self.exclusion_zones),
+            'needs_retrain': fp != entry['loaded_fingerprint'],
+        })
+        self.on_template_selection_changed()
+        self.update_status(
+            f"已把参数应用到 '{class_id}'" + ("，下次运行将自动重训" if entry['needs_retrain'] else ""), "success")
+
+    def ensure_templates_ready(self):
+        """逐条比对指纹；参数变了的条目用自己保存的训练图重训并换入新模板。"""
+        for entry in self.template_entries:
+            if not entry.get('needs_retrain'): continue
+            class_id = entry['class_id']
+            if entry['train_image'] is None:
+                self.update_status(f"'{class_id}' 参数已改但本次会话没有训练图，沿用磁盘模板", "fail")
+                entry['needs_retrain'] = False
+                continue
+            self.update_status(f"'{class_id}' 参数已变，正在自动重训...", "running")
+            try:
+                result = self.matcher.train(
+                    entry['train_image'], entry['roi'], class_id, entry['train_params'],
+                    os.path.dirname(entry['path']), exclusion_zones=entry['exclusion_zones'],
+                    positive_mask=entry['positive_mask'], negative_mask=entry['negative_mask'])
+                entry['path'] = result['yaml_path']
+                self.template_paths[class_id] = result['yaml_path']
+                self.matcher.add_template_class(result['yaml_path'])
+                self.template_gradients.pop(class_id, None)
+                entry['loaded_fingerprint'] = entry['fingerprint']
+                entry['needs_retrain'] = False
+                self.update_status(f"'{class_id}' 自动重训完成", "success")
+            except Exception as e:
+                traceback.print_exc()
+                self.update_status(f"'{class_id}' 自动重训失败: {e}", "fail")
+                entry['needs_retrain'] = False
+
     def train_template(self):
         if self.train_image is None: self.update_status("请先加载训练图", "fail"); return
         if self.roi_rect is None or self.roi_rect.isNull(): self.update_status("请先绘制ROI", "fail"); return
@@ -943,14 +1328,7 @@ class TemplateMatchingApp(QMainWindow):
             self.update_status(f"类别名含非法字符, 将以 '{base_name}' 命名模板文件", "running")
         self.update_status("开始训练...", "running"); self.start_timer()
         try:
-            train_params = {
-                'pyramid_levels': self._parse_pyramid_levels(self.pyramid_levels_input),
-                'feature_num': self.create_feature_num.value(), 'weak_thresh': self.create_weak_thresh.value(),
-                'strong_thresh': self.create_strong_thresh.value(), 'angle_start': self.create_angle_start.value(),
-                'angle_extent': self.create_angle_extent.value(), 'angle_step': self.create_angle_step.value(),
-                'scale_start': self.create_scale_start.value(), 'scale_end': self.create_scale_end.value(),
-                'scale_step': self.create_scale_step.value(),
-            }
+            train_params = self.collect_train_params()
             # 只选"目录": 文件名统一由类别名称决定, 避免文件名/目录语义混淆
             save_dir = QFileDialog.getExistingDirectory(self, "选择模板保存目录", "")
             if not save_dir: self.update_status("训练已取消", "success"); self.stop_timer(); return
@@ -970,6 +1348,14 @@ class TemplateMatchingApp(QMainWindow):
             )
             if result:
                 x, y, w, h = self.roi_rect.getRect()
+                # 训练完直接进模板管理器, 不必再去文件对话框手动添加 (对齐 C# 工具)
+                try:
+                    self._add_template_path(result['yaml_path'], train_params=train_params,
+                                            roi=(x, y, w, h), train_image=self.train_image,
+                                            positive_mask=positive_mask, negative_mask=negative_mask,
+                                            exclusion_zones=self.exclusion_zones)
+                except Exception as e:
+                    self.update_status(f"模板已保存, 但加载进句柄失败: {e}", "fail"); traceback.print_exc()
                 # 先清结果表(会把预览图还原成原始训练图), 再叠加特征点预览,
                 # 否则 clear_results_table 会把刚贴上去的特征点抹掉
                 self.clear_results_table()
