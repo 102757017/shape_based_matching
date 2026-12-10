@@ -165,13 +165,16 @@ class Matcher:
 
     def estimate_thresholds(self, train_image, roi_rect_tuple, feature_num=None,
                             positive_mask=None, negative_mask=None, exclusion_zones=None,
-                            scale_end=None, weak_ratio=0.5, run_self_check=True):
+                            scale_end=None, weak_ratio=0.5, robust_margin=10.0,
+                            robust_floor=40.0, run_self_check=True):
         """自动探测这张训练图(ROI 区域)合适的弱/强阈值, 免得逐张图手调。
 
-        原理: 拿训练图自身的梯度分布做搜索 —— 沿"梯度幅值的分位数"撒候选强阈值,
-        每个候选都真实跑一遍特征提取, 挑"候选点富余度约 3 倍且特征点数够"的那组。
-        弱阈值默认取强阈值的一半(弱阈值作用于场景侧响应图, 强阈值只决定训练选点的门槛,
-        见下面 weak_ratio)。
+        原理: 沿"ROI 梯度幅值的分位数"撒候选强阈值, 每个候选都真跑一遍训练 + 匹配,
+        但匹配的场景不是训练图本身, 而是训练图**合成退化**后的几档"离焦模糊 + 暗光降对比"
+        副本 —— 只有扛得住这种退化的阈值才算数, 避免阈值一路顶到"模板图独有的极端高光边缘"上。
+        选法: 先看候选里"最好能做到多稳"(best_robust), 再在
+        robust >= max(robust_floor, best_robust - robust_margin) 的候选里取强阈值最大的那个;
+        全都扛不住时取最稳的一组并在 note 里提示。
 
         :param train_image: 训练图 (灰度或 BGR ndarray)
         :param roi_rect_tuple: ROI (x, y, w, h)
@@ -179,16 +182,20 @@ class Matcher:
         :param positive_mask / negative_mask: ROI 尺寸的 uint8 涂抹掩码 (语义同 train)
         :param exclusion_zones: 排除区域 (语义同 train)
         :param scale_end: 训练时的最大尺度, 只影响内部 padding 计算 (默认 1.0)
-        :param weak_ratio: 弱阈值 = weak_ratio * 强阈值
-        :param run_self_check: 是否跑一次"训练图自匹配"冒烟测试
+        :param weak_ratio: 弱阈值 = weak_ratio * 强阈值 (内部会夹到 < 强阈值)
+        :param robust_margin: 允许比"最优鲁棒分"低多少分 (默认 10); 调小 -> 更偏向低强阈值
+        :param robust_floor: 绝对兜底下限 (默认 40); 最好的一组都到不了就取最稳的并警告
+        :param run_self_check: 是否额外跑一次"训练图原图自匹配"冒烟测试
         :return dict: weak_thresh / strong_thresh / ok / candidates / features /
                       requested_features / median_gradient / p95_gradient /
-                      self_score / note / features_image (带红点的 ROI 预览)
+                      robust_score / self_score / note / features_image (带红点的 ROI 预览)
         """
         options = {}
         if feature_num is not None: options['feature_num'] = int(feature_num)
         if scale_end is not None: options['scale_end'] = float(scale_end)
         options['weak_ratio'] = float(weak_ratio)
+        options['robust_margin'] = float(robust_margin)
+        options['robust_floor'] = float(robust_floor)
         options['run_self_check'] = bool(run_self_check)
         return self._impl.estimate_thresholds(
             train_image, list(roi_rect_tuple), positive_mask, negative_mask,

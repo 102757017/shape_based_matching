@@ -4,19 +4,35 @@
 // 背景: line2D 的 weak_thresh / strong_thresh 是"贴着图走"的参数 ——
 //   强阈值 = 训练图上梯度够强才能当模板特征点(只作用于训练侧, 不参与场景响应图),
 //   弱阈值 = 场景图上多弱的边可以参与匹配(只作用于匹配侧, 不参与训练选点),
-// 不同图片对比度差一个量级, 手调非常痛苦。这里直接按训练图自身的梯度分布搜索。
+// 不同图片对比度差一个量级, 手调非常痛苦。
 //
-// 做法(全部复用训练时的口径, 绝不另起炉灶):
+// 旧做法的坑(2026-12 重构): 原来只按"训练图自身梯度分位数 + 候选点约为期望特征点 3 倍"
+// 打分, 这个口径完全不看场景, 于是会一路顶到搜索上界。实测 test/case4(亮红零件模板 vs
+// 暗光/离焦实拍场景)给出的建议是 弱 127.5 / 强 255, 五张场景图全部匹配失败(得分 0~9);
+// test/case3、test/case5 同样是强阈值被顶到 200 以上、真实场景几乎匹配不上。
+// 根因: 强阈值越高, 候选池越小, selectScatteredFeatures 的初始间距
+//   (distance = 候选数/特征数 + 1) 也越小, 特征点会挤在少数几条极端锐利的
+//   高光/反光边缘上 —— 而这类边缘恰恰是离焦和反光最先抹掉的东西。实测同一张模板图:
+//   强=255(候选 287) 时特征点只占 55 个粗网格, 强=10 时占 97 个, 场景平均分从 2.9 涨到 63.7。
+//   "候选点约 3 倍"恰好会把这个退化解判成最优, 因为 287/100 ≈ 2.87。
+//   弱阈值跟着 strong * weak_ratio 水涨船高只是次要因素(实测在同一 strong 下, weak 从 1 调到
+//   127 影响很小), 但它同样失去了"按场景侧口径定值"的意义。
+//
+// 新做法(仍然复用训练时的口径, 绝不另起炉灶):
 //   1. 按 train() 同样的方式做 padding / 组合掩码(正向-负向-排除区);
 //   2. 梯度分布直接取自训练同款的 ColorGradientPyramid(它是 public 成员),
-//      而不是自己复刻一遍 Sobel, 免得口径漂移;
-//   3. 沿"梯度幅值的分位数"撒一遍强阈值候选, 每个候选真实跑一遍
-//      ColorGradientPyramid(弱=比例*强) + extractTemplate,
-//      拿到候选点数 n_cand 与实际特征点数 n_feat;
-//   4. 打分选最优:
-//        - 候选点数相对期望特征点数的富余度接近 3 倍(太少填不满点, 太多摊得太散且掺噪声)
-//        - 特征点数达到期望值的 60% 以上(至少 10 个)
-//   5. 可选做一次"自匹配自检": 用训练图自己当场景匹配一次, 给出置信度做冒烟测试。
+//      用来撒候选强阈值, 并给出"ROI 梯度中位数"等诊断;
+//   3. **对每个候选阈值做真实的退化自匹配**: 把训练图按"离焦模糊 + 暗光降对比"
+//      合成 3 档退化场景, 用候选阈值真跑一遍 addTemplate + match, 取"真值位置上"
+//      的最低得分作为该候选的鲁棒分 robust。这一步直接度量"模板会不会过拟合到
+//      模板图独有的极端高光边缘", 而不是靠候选点数猜;
+//   4. 选阈值: 先看候选里"最好能做到多稳"(best_robust), 再在
+//      robust >= max(robust_floor, best_robust - robust_margin) 的候选里取**强阈值最大**
+//      的那个 —— 强阈值越大特征点越硬, 但只要鲁棒分离最优不远就算过关;
+//      若所有候选都到不了这条线, 退而取 robust 最高的那个并在 note 里说明;
+//      用"相对最优的容差"而不是单一绝对下限, 是因为不同图的鲁棒分上限差很多
+//      (干净合成件 90+, 草地纹理只有 30 上下), 固定下限要么形同虚设要么永远不可达;
+//   5. 可选做一次"原图自匹配自检"(self_score), 作为口径一致性的冒烟指标。
 // ============================================================================
 #include "matcher_core.h"
 
@@ -112,6 +128,9 @@ cv::Mat draw_features_on_roi(const cv::Mat& padded_img,
                              float weak, float strong, int feature_num,
                              int padding, int w, int h) {
     cv::Mat preview = padded_img(cv::Rect(padding, padding, w, h)).clone();
+    // 预览图统一成三通道: 灰度图上画 (0,0,255) 只会取到第一个分量(黑点), 看不出特征点。
+    if (preview.channels() == 1) cv::cvtColor(preview, preview, cv::COLOR_GRAY2BGR);
+    else if (preview.channels() == 4) cv::cvtColor(preview, preview, cv::COLOR_BGRA2BGR);
     line2Dup::Template templ;
     {
         CoutSuspend muted;
@@ -129,6 +148,72 @@ cv::Mat draw_features_on_roi(const cv::Mat& padded_img,
         }
     }
     return preview;
+}
+
+// ---------------------------------------------------------------------------
+// 合成退化档位: 现场图相对模板图常见的两类损失 —— 离焦(高斯模糊, 抹掉高频锐边)
+// 与暗光(整体乘系数, 按比例压低梯度幅值)。三档覆盖"轻微/明显/严重", 取最差一档
+// 作为候选阈值的鲁棒分, 因此阈值不会朝"只有模板图才有的极端高光边缘"上跑。
+// ---------------------------------------------------------------------------
+struct DegradeLevel {
+    double sigma;   // 高斯模糊标准差(像素), 模拟离焦
+    float alpha;    // 灰度乘系数, 模拟暗光/低对比
+};
+
+const DegradeLevel kDegradeLevels[] = {
+    {1.2, 0.75f},   // 轻微离焦 + 略暗
+    {2.2, 0.50f},   // 明显离焦 + 半亮度
+    {3.2, 0.35f},   // 重离焦 + 暗光
+};
+constexpr int kDegradeCount = static_cast<int>(sizeof(kDegradeLevels) / sizeof(kDegradeLevels[0]));
+
+// 判定"命中真值位置"的容差(像素)。自匹配的正确位置是模板包围盒左上角,
+// 粗层定位精度受 T 限制, 留一点余量。
+constexpr int kSelfTolPx = 16;
+
+// 大图降档阈值: 退化评估要给每个候选跑一遍 addTemplate + K 次匹配,
+// 面积越大越慢, 超过它只保留最重一档(最重一档本来就是约束项)。
+constexpr double kHeavyPaddedArea = 8.0e6;
+
+cv::Mat degrade_scene(const cv::Mat& src, double sigma, float alpha) {
+    cv::Mat blurred;
+    if (sigma > 0.05)
+        cv::GaussianBlur(src, blurred, cv::Size(0, 0), sigma, sigma, cv::BORDER_REPLICATE);
+    else
+        blurred = src;
+    if (alpha >= 0.999f) return blurred;
+    cv::Mat out;
+    blurred.convertTo(out, blurred.type(), static_cast<double>(alpha), 0.0);
+    return out;
+}
+
+// 在退化场景上跑一次匹配, 只取"落在真值位置附近"的最高置信度。
+// 只看真值位置而不是全局最大值: 模板若过拟合到某块高光, 它可能在这块高光上到处高分,
+// 那属于误报而不是"还能认得出目标"。
+float self_match_score(line2Dup::Detector& det, const cv::Mat& scene,
+                       const std::string& class_id, int template_id,
+                       int tl_x, int tl_y, int tol) {
+    line2Dup::MatchParams mp;
+    mp.class_ids.assign(1, class_id);
+    mp.min_confidence = 1.f;   // 只要能出结果即可, 由调用方决定合格线
+    mp.nms = true;
+    mp.nms_overlap = 0.3f;
+    mp.use_refine = false;
+    mp.fill_overlap = false;
+    mp.max_matches = 0;
+
+    std::vector<line2Dup::Match> ms;
+    {
+        CoutSuspend muted;
+        ms = det.match(scene, mp);
+    }
+    float best = 0.f;
+    for (const auto& m : ms) {
+        if (m.template_id != template_id) continue;
+        if (std::abs(m.x - tl_x) <= tol && std::abs(m.y - tl_y) <= tol)
+            best = std::max(best, m.similarity);
+    }
+    return best;
 }
 
 }  // namespace
@@ -163,10 +248,27 @@ ThresholdEstimate estimate_train_thresholds(
         roi_image.convertTo(conv, CV_8U, mx > 0.0 ? 255.0 / mx : 1.0, 0.0);
         roi_image = conv;
     }
+    // 通道数收敛到"单通道或三通道": 场景侧 fusion 链的首节点只认这两种
+    // (BGR2GRAY_8UC3_8U 或 Gauss1x5_8U), 4 通道输入会直接触发
+    // "first node is not compatible" 断言。训练侧能容忍 4 通道(走 BGRA2GRAY),
+    // 但匹配侧不能 —— 这里先归一, 免得探测阶段崩在断言上。
+    if (roi_image.channels() == 4) {
+        cv::cvtColor(roi_image, roi_image, cv::COLOR_BGRA2BGR);
+    } else if (roi_image.channels() != 1 && roi_image.channels() != 3) {
+        cv::Mat gray;
+        cv::cvtColor(roi_image, gray,
+                     roi_image.channels() == 2 ? cv::COLOR_YUV2GRAY_YUY2 : cv::COLOR_BGR2GRAY);
+        roi_image = gray;
+    }
 
+    // padding 与 MatcherCore::train 保持一致: 只需容下"ROI 绕自身中心旋转/缩放后的
+    // 扫掠包围盒"。旧公式 diagonal*max_scale*1.5 + 50 对扁长 ROI 会开出数倍面积的
+    // padded 图, 探测阶段的耗时与内存都随面积线性上涨, 且自检的"4M 像素"上限会被
+    // 轻易触发 —— 大模板反而拿不到自检保护, 正好是 case3/case4/case5 翻车的那批图。
     double diagonal = std::sqrt(static_cast<double>(w) * w + static_cast<double>(h) * h);
-    double max_scale = std::max(opt.scale_end, 1.0f);
-    int padding = static_cast<int>(diagonal * max_scale * 1.5) + 50;
+    double max_scale = std::max(static_cast<double>(opt.scale_end), 1.0);
+    int padding = static_cast<int>(
+        std::ceil((diagonal * max_scale - std::min(w, h)) * 0.5)) + 60;
     const int padded_w = w + 2 * padding, padded_h = h + 2 * padding;
 
     cv::Mat padded_img = cv::Mat::zeros(padded_h, padded_w, roi_image.type());
@@ -196,7 +298,7 @@ ThresholdEstimate estimate_train_thresholds(
         }
     }
 
-    // ---------- 3. 梯度分布统计 ----------
+    // ---------- 3. 梯度分布统计(只用于撒候选强阈值 + 诊断) ----------
     // 直接拿训练同款的 ColorGradientPyramid(public 成员)当数据源, 不另写一套 Sobel。
     // 这里用"很宽松"的弱阈值先建一次: hysteresis 几乎不放过任何像素, magnitude
     // 就接近原始梯度分布, 用来撒候选强阈值最合适。
@@ -219,6 +321,8 @@ ThresholdEstimate estimate_train_thresholds(
     }
     out.mask_pixels = static_cast<int>(grads.size());
     out.features_image = roi_image.clone();
+    if (out.features_image.channels() == 1)
+        cv::cvtColor(out.features_image, out.features_image, cv::COLOR_GRAY2BGR);
 
     if (out.mask_pixels < 20) {
         out.note = "有效区域太小(疑似涂抹掩码把 ROI 屏蔽光了), 无法探测阈值。";
@@ -239,117 +343,165 @@ ThresholdEstimate estimate_train_thresholds(
         0.82f, 0.80f, 0.77f, 0.75f, 0.72f, 0.70f, 0.65f, 0.60f, 0.55f, 0.50f,
         0.45f, 0.40f, 0.35f, 0.30f, 0.25f, 0.20f, 0.15f
     };
-    std::vector<float> ladder;
-    for (float q : kQuantiles) {
-        float v = std::min(quantile_sorted(grads, q), opt.strong_max);
+    // 分位表本身是"从大到小"写的, 这里反过来遍历, 得到升序阶梯, 并按"相邻至少相差 10%"
+    // 去重 —— 重尾分布(高光/反光)下高端分位会挤成一堆, 全评估一遍纯属浪费。
+    std::vector<float> ladder;   // 升序
+    for (int qi = static_cast<int>(sizeof(kQuantiles) / sizeof(kQuantiles[0])) - 1; qi >= 0; --qi) {
+        float v = std::min(quantile_sorted(grads, kQuantiles[qi]), opt.strong_max);
         v = std::max(v, opt.strong_min);
-        if (!ladder.empty() && std::fabs(ladder.back() - v) < 0.5f) continue;
+        if (!ladder.empty() && v <= ladder.back() * 1.10f) continue;
         ladder.push_back(v);
     }
+    if (ladder.empty()) {
+        out.note = "未能从梯度分布中生成候选阈值, 已回退到默认阈值。";
+        return out;
+    }
+
+    // ---------- 5. 退化场景(合成离焦 + 暗光) ----------
+    // 场景 = padded 训练图本身; 尺寸补到 16 的倍数(MIPP 步长要求), 与 MatcherCore::match 一致。
+    cv::Mat scene_base = padded_img.clone();
+    if (scene_base.rows % 16 != 0 || scene_base.cols % 16 != 0) {
+        const int nh = (scene_base.rows + 15) / 16 * 16;
+        const int nw = (scene_base.cols + 15) / 16 * 16;
+        cv::Mat padded = cv::Mat::zeros(nh, nw, scene_base.type());
+        scene_base.copyTo(padded(cv::Rect(0, 0, scene_base.cols, scene_base.rows)));
+        scene_base = padded;
+    }
+    std::vector<cv::Mat> scenes;
+    const bool heavy = static_cast<double>(padded_w) * padded_h > kHeavyPaddedArea;
+    const int first_level = heavy ? kDegradeCount - 1 : 0;   // 大图只跑最重一档
+    for (int k = first_level; k < kDegradeCount; ++k)
+        scenes.push_back(degrade_scene(scene_base, kDegradeLevels[k].sigma,
+                                       kDegradeLevels[k].alpha));
+
+    cv::Mat obj_mask = cv::Mat::zeros(padded_h, padded_w, CV_8UC1);
+    cv::rectangle(obj_mask, cv::Rect(padding, padding, w, h), cv::Scalar(255), -1);
+
+    std::vector<int> levels = opt.pyramid_levels;
+    if (levels.empty()) levels = {4, 8};
 
     const int min_features = std::max(10, static_cast<int>(std::round(out.requested_features * 0.6f)));
-    const float target_surplus = 3.0f;   // 候选点数 / 期望特征点数
 
+    // ---------- 6. 逐个候选真跑一遍: 训练模板 + 退化自匹配 ----------
     struct Cand {
         float strong = 0.f;
         float weak = 0.f;
-        int n_cand = 0;
         int n_feat = 0;
-        float cost = 0.f;
+        float robust = 0.f;      // 各退化档自匹配得分的最小值
     };
     std::vector<Cand> scored;
     scored.reserve(ladder.size());
 
     for (float s : ladder) {
-        const float wk = s * opt.weak_ratio;
+        // 弱阈值仍是强阈值的比例(对外参数语义不变), 但夹住上界保证 weak < strong:
+        // 两者作用于不同侧, 同值时 strong 侧会连带把场景门控抬得过高。
+        float wk = s * opt.weak_ratio;
+        wk = std::max(wk, 1.0f);
+        wk = std::min(wk, s * 0.95f);
+
         Cand c;
         c.strong = s;
         c.weak = wk;
 
-        line2Dup::ColorGradientPyramid pyr(padded_img, padded_mask, wk,
-                                           static_cast<size_t>(out.requested_features), s);
-        c.n_cand = count_candidates(pyr.magnitude, pyr.angle, local_mask, s);
-
-        line2Dup::Template templ;
+        line2Dup::Detector det(out.requested_features, levels, wk, s);
+        int tid = -1;
         {
             CoutSuspend muted;
-            if (pyr.extractTemplate(templ))
-                c.n_feat = static_cast<int>(templ.features.size());
+            tid = det.addTemplate(padded_img, "self", obj_mask, 0);
         }
+        if (tid < 0) continue;
 
-        float surplus = static_cast<float>(c.n_cand) / static_cast<float>(out.requested_features);
-        c.cost = std::fabs(std::log(std::max(surplus, 1e-3f) / target_surplus));
-        if (c.n_cand <= 4) c.cost += 5.0f;    // 候选都不够, 模板会直接失败
-        if (c.n_feat < min_features)
-            c.cost += 2.0f * static_cast<float>(min_features - c.n_feat) / static_cast<float>(min_features);
-        else
-            c.cost += 0.1f * static_cast<float>(c.n_feat - out.requested_features) /
-                      static_cast<float>(out.requested_features);
+        const std::vector<line2Dup::Template>& tps = det.getTemplates("self", tid);
+        const line2Dup::Template* t0 = nullptr;
+        for (const auto& t : tps)
+            if (t.pyramid_level == 0) { t0 = &t; break; }
+        if (t0 == nullptr && !tps.empty()) t0 = &tps[0];
+        if (t0 == nullptr) continue;
+        c.n_feat = static_cast<int>(t0->features.size());
+        if (c.n_feat < 10) continue;
+
+        c.robust = 100.f;
+        for (const cv::Mat& scene : scenes) {
+            const float sc = self_match_score(det, scene, "self", tid,
+                                              t0->tl_x, t0->tl_y, kSelfTolPx);
+            c.robust = std::min(c.robust, sc);
+        }
         scored.push_back(c);
     }
 
-    const Cand* best = nullptr;
+    // ---------- 7. 选阈值 ----------
+    // 主规则: 先看这批候选"最好能做到多稳"(best_robust), 再在
+    //   robust >= max(robust_floor, best_robust - robust_margin)
+    // 的候选里取**强阈值最大**的那个 —— 强阈值越大特征点越硬, 但只要鲁棒分离最优不远,
+    // 就说明它没有过拟合到模板图独有的极端高光边缘。
+    // 用"相对最优的容差"而不是单一绝对下限, 是因为不同图的鲁棒分上限差很多:
+    // 干净合成件能到 90+, 草地纹理这类只能到 30 左右, 固定下限要么形同虚设要么永远不可达。
+    // 绝对下限只做兜底: 最好都到不了它, 就取鲁棒分最高的并明确提示。
+    float best_robust = -1.f;
+    for (const Cand& c : scored)
+        if (c.n_feat >= min_features) best_robust = std::max(best_robust, c.robust);
+    const float target = std::max(opt.robust_floor, best_robust - opt.robust_margin);
+
+    const Cand* best = nullptr;          // 达标候选里强阈值最大的
+    const Cand* most_robust = nullptr;   // 兜底: 全体候选里鲁棒分最高的
     for (const Cand& c : scored) {
-        if (best == nullptr) { best = &c; continue; }
-        if (c.cost < best->cost - 1e-6f) { best = &c; continue; }
-        // 打分打平时选更强的阈值: 特征点更"硬", 抗噪一点
-        if (c.cost <= best->cost + 1e-6f && c.strong > best->strong) best = &c;
+        // 打平时取强阈值更大的(更保守): 同样的鲁棒分下, 特征点更硬一点更抗误报
+        if (most_robust == nullptr || c.robust >= most_robust->robust) most_robust = &c;
+        if (c.n_feat < min_features) continue;
+        if (c.robust + 1e-3f >= target) {
+            if (best == nullptr || c.strong > best->strong) best = &c;
+        }
     }
+    const bool reached_target = (best != nullptr);
+    if (best == nullptr) best = most_robust;
     if (best == nullptr) {
-        out.note = "未能从候选阈值中选出可用组合, 已回退到默认阈值。";
-        return out;
-    }
-    // 所有候选都取不到像样的特征点: 这不是"阈值选得不好", 而是 ROI 选得不好,
-    // 别硬塞一个看着像模像样的数字给用户。
-    if (best->n_feat < 10 || best->n_cand == 0) {
-        out.note = "ROI 内取不到足够的强边缘(候选点 " + std::to_string(best->n_cand) +
-                   " / 特征点 " + std::to_string(best->n_feat) +
-                   "), 该 ROI 不适合模板训练: 请确认 ROI 是否框住目标本体, 或用涂抹掩码去掉杂纹理。";
+        out.note = "ROI 内取不到足够的强边缘, 该 ROI 不适合模板训练: 请确认 ROI 是否框住目标本体, "
+                   "或用涂抹掩码去掉杂纹理。";
         return out;
     }
 
     out.strong_thresh = std::round(best->strong * 10.f) / 10.f;
     out.weak_thresh = std::round(best->weak * 10.f) / 10.f;
-    out.candidates = best->n_cand;
     out.features = best->n_feat;
+    out.robust_score = best->robust;
     out.ok = true;
 
-    // ---------- 5. 提示语 ----------
-    char buf[256];
+    // ---------- 8. 候选点数诊断(只在最终阈值上算一次) ----------
+    {
+        CoutSuspend muted;
+        line2Dup::ColorGradientPyramid pyr(padded_img, padded_mask, best->weak,
+                                           static_cast<size_t>(out.requested_features),
+                                           best->strong);
+        out.candidates = count_candidates(pyr.magnitude, pyr.angle, local_mask, best->strong);
+    }
+
+    // ---------- 9. 提示语 ----------
+    char buf[320];
     std::snprintf(buf, sizeof(buf),
                   "建议阈值: 弱 %.1f / 强 %.1f (期望特征点 %d, 实得 %d, 候选点 %d, "
-                  "ROI 梯度中位数 %.1f)",
+                  "ROI 梯度中位数 %.1f, 退化自匹配最差 %.1f)",
                   out.weak_thresh, out.strong_thresh, out.requested_features,
-                  out.features, out.candidates, out.median_gradient);
+                  out.features, out.candidates, out.median_gradient, out.robust_score);
     out.note = buf;
 
+    if (!reached_target) {
+        std::snprintf(buf, sizeof(buf),
+                      " | 注意: 所有候选阈值在\"离焦/暗光\"退化场景下自匹配都到不了 %.0f 分"
+                      "(最好只有 %.1f), 已取最稳的一组。请确认训练图与现场图差异是否过大, "
+                      "或适当降低特征点数量/放大 ROI。",
+                      target, out.robust_score);
+        out.note += buf;
+    }
     if (out.features < min_features)
         out.note += " | 注意: ROI 内够强的边缘不足, 已尽量取满; 确认 ROI 是否框住目标本体, 或用涂抹掩码去掉杂纹理。";
-    if (out.median_gradient > 60.f)
-        out.note += " | 注意: ROI 纹理丰富, 建议阈值已按'够强但不吃纹理'的口径给出。";
     if (out.strong_thresh < 12.f)
-        out.note += " | 注意: 该图整体对比很低, 阈值已压得很低; 若匹配误报多, 请把强阈值手动抬高 10~20。";
+        out.note += " | 注意: 该图整体对比很低, 强阈值已压得很低; 若匹配误报多, 请把强阈值手动抬高 10~20。";
 
-    // ---------- 6. 自匹配自检(冒烟测试) ----------
-    if (opt.run_self_check && static_cast<size_t>(padded_h * padded_w) <= 4000000) {
+    // ---------- 10. 原图自匹配自检(冒烟测试) ----------
+    if (opt.run_self_check && static_cast<double>(padded_w) * padded_h <= 1.6e7) {
         try {
-            std::vector<int> levels = opt.pyramid_levels;
-            if (levels.empty()) levels = {4, 8};
-
             // 场景 = 训练图本身。不做任何滤波: 与 MatcherCore::match 的口径一致
             // (模板与场景两侧都不滤), 这样自检得分就是真实可达的上限。
-            cv::Mat scene = padded_img.clone();
-            if (scene.rows % 16 != 0 || scene.cols % 16 != 0) {
-                const int nh = (scene.rows + 15) / 16 * 16;
-                const int nw = (scene.cols + 15) / 16 * 16;
-                cv::Mat padded = cv::Mat::zeros(nh, nw, scene.type());
-                scene.copyTo(padded(cv::Rect(0, 0, scene.cols, scene.rows)));
-                scene = padded;
-            }
-
-            cv::Mat obj_mask = cv::Mat::zeros(padded_h, padded_w, CV_8UC1);
-            cv::rectangle(obj_mask, cv::Rect(padding, padding, w, h), cv::Scalar(255), -1);
-
             line2Dup::Detector det(out.requested_features, levels,
                                    out.weak_thresh, out.strong_thresh);
             int tid = -1;
@@ -358,25 +510,23 @@ ThresholdEstimate estimate_train_thresholds(
                 tid = det.addTemplate(padded_img, "self", obj_mask, 0);
             }
             if (tid >= 0) {
-                line2Dup::MatchParams mp;
-                mp.min_confidence = 0.f;
-                std::vector<line2Dup::Match> ms;
-                {
-                    CoutSuspend muted;
-                    ms = det.match(scene, mp);
-                }
-                if (!ms.empty()) out.self_score = static_cast<float>(ms[0].similarity);
+                const std::vector<line2Dup::Template>& tps = det.getTemplates("self", tid);
+                int tl_x = 0, tl_y = 0;
+                for (const auto& t : tps)
+                    if (t.pyramid_level == 0) { tl_x = t.tl_x; tl_y = t.tl_y; break; }
+                out.self_score = self_match_score(det, scene_base, "self", tid,
+                                                  tl_x, tl_y, kSelfTolPx);
             }
         } catch (...) {
             out.self_score = -1.0;   // 自检失败不影响主结果
         }
         if (out.self_score >= 0.0) {
-            std::snprintf(buf, sizeof(buf), " | 自匹配自检得分 %.1f%%", out.self_score);
+            std::snprintf(buf, sizeof(buf), " | 原图自匹配自检 %.1f%%", out.self_score);
             out.note += buf;
         }
     }
 
-    // ---------- 7. 特征点预览图 ----------
+    // ---------- 11. 特征点预览图 ----------
     out.features_image = draw_features_on_roi(padded_img, padded_mask, out.weak_thresh,
                                               out.strong_thresh, out.requested_features,
                                               padding, w, h);

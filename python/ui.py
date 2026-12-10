@@ -997,12 +997,16 @@ class TemplateMatchingApp(QMainWindow):
         # 阈值自动探测: 免去逐张图手调弱/强阈值
         self.create_weak_ratio = QDoubleSpinBox(); self.create_weak_ratio.setRange(0.1, 0.9)
         self.create_weak_ratio.setValue(0.5); self.create_weak_ratio.setSingleStep(0.05)
-        self.create_weak_ratio.setToolTip("弱阈值 = 该比例 x 强阈值 (弱阈值只参与场景图梯度过滤)")
+        self.create_weak_ratio.setToolTip(
+            "弱阈值 = 该比例 x 强阈值 (弱阈值只参与场景图梯度过滤)。\n"
+            "只是候选阈值之间的比例约定; 探测时会在此基础上判断哪组能扛住现场退化。")
         self.btn_estimate_thresh = QPushButton("按当前训练图自动探测阈值")
         self.btn_estimate_thresh.setToolTip(
             "按当前训练图 + ROI + 涂抹掩码自动给出弱/强阈值并回填。\n"
-            "原理: 沿 ROI 内梯度幅值的分位数撒候选强阈值, 每个候选真实跑一遍特征提取,\n"
-            "挑“候选点约为期望特征点 3 倍且特征点数够”的那组。")
+            "原理: 沿 ROI 内梯度幅值的分位数撒候选强阈值, 每个候选真实跑一遍训练 + 匹配;\n"
+            "匹配场景不是训练图本身, 而是训练图合成退化(离焦模糊 + 暗光降对比)后的几档副本 ——\n"
+            "只有扛得住这种退化的阈值才算数, 再在其中取强阈值最大的那组。\n"
+            "这样可以避免阈值一路顶到“模板图独有的极端高光/反光边缘”上, 现场一离焦就匹配不上。")
         self.btn_estimate_thresh.clicked.connect(self.estimate_thresholds)
         detect_layout = QHBoxLayout()
         detect_layout.setSpacing(6)
@@ -1975,7 +1979,7 @@ class TemplateMatchingApp(QMainWindow):
         if positive_mask is not None and not np.any(positive_mask):
             self.update_status("涂抹的识别区域为空 (全部被擦除), 无法探测阈值", "fail"); return
 
-        self.update_status("正在探测阈值 (每个候选都要真实跑一遍特征提取, 稍等)...", "running")
+        self.update_status("正在探测阈值 (每个候选都要真实跑一遍训练 + 退化场景自匹配, 稍等)...", "running")
         self.start_timer()
         try:
             r = self.matcher.estimate_thresholds(

@@ -11,7 +11,8 @@ import sys
 os.environ["QT_QPA_PLATFORM"] = "offscreen"
 HERE = os.path.dirname(os.path.abspath(__file__))            # py_tests/
 ROOT = os.path.dirname(os.path.dirname(HERE))                                  # 项目根目录
-sys.path.insert(0, ROOT)                                      # 让根目录的 ui.py 可导入
+sys.path.insert(0, os.path.join(ROOT, "python"))               # ui.py / matcher.py 都在 python/ 下
+sys.path.insert(0, ROOT)
 
 import numpy as np
 import cv2
@@ -34,7 +35,7 @@ if img.ndim == 4:
 # ---- 路径1: 没加载训练图必须先拒绝 ----
 win.train_image = None
 win.estimate_thresholds()
-msg = win.status_bar.currentMessage()
+msg = win.status_msg.text()
 print("无训练图提示:", msg)
 assert "请先加载训练图" in msg, f"无训练图时未给出提示: {msg}"
 
@@ -50,12 +51,15 @@ win.estimate_thresholds()
 weak, strong = win.create_weak_thresh.value(), win.create_strong_thresh.value()
 res = captured["result"]
 print("回填后阈值: 弱 %.1f / 强 %.1f (原 30.0 / 60.0)" % (weak, strong))
-print("状态栏:", win.status_bar.currentMessage())
+print("状态栏:", win.status_msg.text())
 
 assert captured.get("applied") is True, "探测失败, UI 未标记为已回填"
 assert weak != 30.0 and strong != 60.0, "探测结果没回填到输入框"
-assert abs(weak - res["weak_thresh"]) < 1e-6, "UI 回填值与 C++ 返回值不一致"
-assert abs(strong - res["strong_thresh"]) < 1e-6, "UI 回填值与 C++ 返回值不一致"
+# 容差 1e-2 而不是 1e-6: C++ 侧是 float32 (round(x*10)/10, 例如 104.30000305175781),
+# UI 侧 QDoubleSpinBox 走 double, 两者相差 3e-6 量级 —— 那是浮点表示误差, 不是回填错误。
+# 语义上的有效精度就是 0.1, 1e-2 已足够拦住"回填错值"级别的回归。
+assert abs(weak - res["weak_thresh"]) < 1e-2, "UI 回填值与 C++ 返回值不一致"
+assert abs(strong - res["strong_thresh"]) < 1e-2, "UI 回填值与 C++ 返回值不一致"
 assert 0.0 < weak < strong <= 255.0, f"阈值区间不合理: {weak} / {strong}"
 assert int(res["features"]) >= 60, f"特征点数太少: {res['features']}"
 assert res["features_image"] is not None, "没有返回带特征点红点的预览图"

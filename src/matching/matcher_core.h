@@ -54,15 +54,19 @@ struct ExclusionZone {
 };
 
 // ---------------- 阈值自动探测 ----------------
-// 训练时 weak_thresh / strong_thresh 必须贴合"这张训练图"的对比度:
-//   强阈值  决定训练图上哪些点够强才能成为模板特征点(太高 -> 特征点太少、模板发虚; 太低 -> 抓到噪声/纹理)
+// 训练时 weak_thresh / strong_thresh 必须同时贴合"训练图"和"现场图":
+//   强阈值  决定训练图上哪些点够强才能成为模板特征点(太高 -> 特征点挤在少数极端锐利的高光边缘上,
+//           现场一离焦就全丢; 太低 -> 抓到噪声/纹理)
 //   弱阈值  决定场景图上多弱的边可以参与匹配(太高 -> 场景下目标边缘对不上、置信度上不去; 太低 -> 噪声 responses 变多)
-// 手调这两个数很痛苦, estimate_train_thresholds() 直接按训练图本身的梯度分布给出建议值。
+// 手调这两个数很痛苦, estimate_train_thresholds() 按"模板能不能认出被劣化过的自己"给出建议值。
 //
 // 打分口径(见 auto_threshold.cpp):
-//   1) 候选点富余度 = 满足"5x5 局部极大 + 幅值 > 强阈值 + 方向量化有效"的点数 / 期望特征点数,
-//      理想在 3 倍左右: 太少了填不满特征点, 太多了特征点会被噪声稀释并摊得太散;
-//   2) 实际特征点数应达到 feature_num 的 60% 以上(至少 10 个), 否则判为不合格并加大罚分。
+//   把训练图合成若干档"离焦模糊 + 暗光降对比"的退化场景, 每个候选阈值真跑一遍
+//   addTemplate + match, 取"真值位置上"的最低置信度作为鲁棒分 robust。
+//   选阈值时先看候选里最好的 robust, 再在 robust 不低于"最优 - robust_margin"的候选里
+//   取强阈值最大的那个 —— 强阈值越大特征点越硬, 但只有扛得住退化才算数;
+//   全都扛不住时取 robust 最高的并提示。
+//   这样阈值不会朝"只有模板图才有的极端高光边缘"上跑(case4: 亮红零件模板 vs 暗光离焦现场)。
 struct ThresholdEstimate {
     float weak_thresh = 30.f;      // 建议弱阈值
     float strong_thresh = 60.f;    // 建议强阈值
@@ -74,6 +78,7 @@ struct ThresholdEstimate {
     int features = 0;              // 该阈值下实际取到的特征点数
     float median_gradient = 0.f;   // 有效区梯度幅值中位数(内部比较用的"等效梯度")
     float p95_gradient = 0.f;
+    float robust_score = -1.f;     // 退化场景自匹配的最低置信度(选阈值用的主指标), -1 = 未计算
     float self_score = -1.f;       // 用训练图自己当场景做一次自匹配的置信度, -1 = 未计算
     std::string note;              // 提示语
     cv::Mat features_image;        // ROI 原图 + 探测到的特征点(红点), 便于肉眼核对
@@ -83,10 +88,19 @@ struct ThresholdSearchOptions {
     int feature_num = 100;         // 与 TrainParams::feature_num 一致
     std::vector<int> pyramid_levels{4, 8};   // 与 TrainParams::pyramid_levels 一致(自检时用)
     float scale_end = 1.f;         // 与 TrainParams::scale_end 一致(只影响 padding 计算, 让统计口径与训练一致)
-    float weak_ratio = 0.5f;       // 弱阈值 = weak_ratio * 强阈值
+    float weak_ratio = 0.5f;       // 弱阈值 = weak_ratio * 强阈值(会自动夹到 < 强阈值)
     float strong_min = 4.f;        // 强阈值搜索下界
     float strong_max = 255.f;      // 强阈值搜索上界(阈值单位就是 0~255, 别超过它)
-    bool run_self_check = true;    // 是否做自匹配自检(略耗时)
+    // 退化场景(离焦 + 暗光)自匹配的选阈值容差: 先看候选里"最好能做到多稳"(best_robust),
+    // 再在 robust >= max(robust_floor, best_robust - robust_margin) 的候选里取强阈值最大的。
+    // 用相对最优的容差而不是单一绝对下限, 是因为不同图的鲁棒分上限差很多(干净合成件 90+,
+    // 草地纹理只有 30 左右), 固定下限要么形同虚设, 要么永远不可达。
+    // 调大 robust_margin -> 更敢用高强阈值(特征点更硬, 但对退化更敏感);
+    // 调小 -> 更偏向低强阈值(更抗退化, 但更容易吃到纹理/噪声)。
+    float robust_margin = 10.f;
+    // 绝对兜底下限: 连最好的一组都到不了它, 就取鲁棒分最高的并在 note 里警告"该模板扛不住退化"。
+    float robust_floor = 40.f;
+    bool run_self_check = true;    // 是否额外做一次"原图自匹配"自检(略耗时)
 };
 
 /// 自动探测某张训练图(ROI 区域)合适的弱/强阈值。

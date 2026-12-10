@@ -164,6 +164,8 @@ sbm::ThresholdSearchOptions thr_options_from_dict(const py::dict& d) {
     if (d.contains("weak_ratio")) o.weak_ratio = d["weak_ratio"].cast<float>();
     if (d.contains("strong_min")) o.strong_min = d["strong_min"].cast<float>();
     if (d.contains("strong_max")) o.strong_max = d["strong_max"].cast<float>();
+    if (d.contains("robust_margin")) o.robust_margin = d["robust_margin"].cast<float>();
+    if (d.contains("robust_floor")) o.robust_floor = d["robust_floor"].cast<float>();
     if (d.contains("run_self_check")) o.run_self_check = d["run_self_check"].cast<bool>();
     return o;
 }
@@ -187,6 +189,7 @@ py::dict PyMatcher::estimate_thresholds(const cv::Mat& train_image, std::vector<
     out["requested_features"] = r.requested_features;
     out["median_gradient"] = r.median_gradient;
     out["p95_gradient"] = r.p95_gradient;
+    out["robust_score"] = r.robust_score;
     out["self_score"] = r.self_score;
     out["note"] = r.note;
     out["features_image"] = py::cast(r.features_image);
