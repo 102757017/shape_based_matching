@@ -1,32 +1,39 @@
-# ui.py
+# -*- coding: utf-8 -*-
+#多类别模板匹配应用程序
 
-import numpy as np
-import sys
-import os
-import json
+
+import csv
 import hashlib
-import time
-import cv2
-import traceback
-import random
-from typing import Dict, List, Tuple, Any, Optional
+import json
 import logging
-from PySide6.QtWidgets import (
-    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout, QTabWidget,
-    QGroupBox, QFormLayout, QLabel, QSpinBox, QDoubleSpinBox,
-    QPushButton, QStatusBar, QFileDialog, QCheckBox, QScrollArea,
-    QLineEdit, QListWidget, QAbstractItemView, QTableWidget, QTableWidgetItem,
-    QHeaderView, QSizePolicy, QDialog, QDialogButtonBox
-)
-from PySide6.QtGui import QPixmap, QImage, QPainter, QPen, QColor, QBrush
-from PySide6.QtCore import Qt, QPoint, QRect, QTimer
-import pprint
+import os
+import random
+import sys
+import time
+import traceback
+from typing import Dict, List, Optional, Tuple
+
+import cv2
+import numpy as np
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt, QTimer
+from PySide6.QtGui import (QAction, QActionGroup, QBrush, QColor, QFont, QIcon,
+                           QImage, QPainter, QPen, QPixmap)
+from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
+                               QDoubleSpinBox, QDialog, QDialogButtonBox,
+                               QFileDialog, QFormLayout, QFrame,
+                               QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+                               QLineEdit, QListWidget, QMainWindow, QMenu,
+                               QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+                               QSplitter, QStatusBar, QStyle, QTabWidget,
+                               QTableWidget, QTableWidgetItem, QToolBar,
+                               QToolButton, QVBoxLayout, QWidget)
 
 try:
     from matcher import Matcher, repair_mojibake, safe_file_name
 except ImportError:
     print("错误: 找不到 'matcher.py' 文件。请确保它与 ui.py 在同一目录下。")
     sys.exit(1)
+
 
 def excepthook(exc_type, exc_value, exc_tb):
     print(f"未捕获的主线程异常: {exc_type.__name__}: {exc_value}")
@@ -37,10 +44,121 @@ sys.excepthook = excepthook
 
 # 匹配极性校验（口径与 C# 工具 PolarityCheck 一致）：内核把梯度按 180° 折叠，
 # 天生极性无关；这里在命中后把模板梯度搬到场景逐点比方向，钝角占多数就剔除。
+# (与旧版一致, 逻辑未动)
 POLARITY_MIN_AGREEMENT = 0.5
 POLARITY_MIN_GRADIENT = 30.0
 POLARITY_MIN_VOTES = 8
 POLARITY_BBOX_MARGIN = 4
+
+# 绘图模式注册表: mode -> (显示名, 主题色, 操作提示)。
+# 画布上方模式条与左侧面板的区域按钮全部由此驱动。
+MODES = {
+    'none':             ('平移视图',   '#5B6B7C', '左键拖动平移, 滚轮缩放'),
+    'roi':              ('主ROI',     '#2FA36B', '在训练图上拖动框选特征提取区域'),
+    'exclude_rect':     ('排除矩形',   '#D64545', '在主ROI内拖动, 训练时忽略该矩形区域'),
+    'exclude_ellipse':  ('排除椭圆',   '#D64545', '在主ROI内拖动, 训练时忽略该椭圆区域'),
+    'brush_positive':   ('涂抹识别区', '#2FA36B', '左键涂抹, 右键擦除; 绿色区域才参与特征提取'),
+    'brush_negative':   ('涂抹排除区', '#D64545', '左键涂抹, 右键擦除; 红色区域排除特征点'),
+    'match_roi':        ('匹配ROI',   '#E8853A', '在测试图上拖动, 匹配时只在该区域内搜索'),
+}
+
+# 一次性绘图模式 (画完自动回到平移); 涂抹模式是持续模式, 笔画结束不退出
+ONE_SHOT_MODES = ('roi', 'exclude_rect', 'exclude_ellipse', 'match_roi')
+BRUSH_MODES = ('brush_positive', 'brush_negative')
+
+IMAGE_FILE_FILTER = "Image Files (*.png *.jpg *.jpeg *.bmp *.tif *.tiff)"
+DROP_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.bmp', '.tif', '.tiff')
+
+APP_STYLE = """
+* { font-family: "Microsoft YaHei UI","Microsoft YaHei","PingFang SC","Noto Sans SC","Segoe UI",sans-serif; }
+QMainWindow, QDialog { background: #EEF1F5; }
+QWidget { color: #22303F; font-size: 12px; }
+QToolTip { background: #FFF8E6; color: #5A4A00; border: 1px solid #E0C97A; padding: 4px 8px; }
+
+/* ---------- 主工具栏 ---------- */
+QToolBar { background: #FFFFFF; border: none; border-bottom: 1px solid #D5DBE3; padding: 5px 10px; spacing: 4px; }
+QToolBar QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 4px 10px; }
+QToolBar QToolButton:hover { background: #F0F6FF; border-color: #B9D2F0; }
+QToolBar QToolButton:pressed { background: #E2EEFC; }
+QToolBar::separator { background: #DCE2EA; width: 1px; margin: 4px 6px; }
+
+/* ---------- 按钮 ---------- */
+QPushButton { background: #FFFFFF; border: 1px solid #C9D2DC; border-radius: 4px; padding: 4px 12px; min-height: 20px; }
+QPushButton:hover { background: #F0F6FF; border-color: #1F6FD0; color: #154F9E; }
+QPushButton:pressed { background: #E2EEFC; }
+QPushButton:focus { border-color: #1F6FD0; }
+QPushButton:disabled { color: #9AA7B4; background: #F4F6F8; border-color: #DDE3EA; }
+QPushButton:checked { background: #E3EEFB; border-color: #1F6FD0; color: #154F9E; font-weight: 600; }
+QPushButton[primary="true"] { background: #1F6FD0; border-color: #1763BC; color: #FFFFFF; font-weight: 600; padding: 5px 18px; }
+QPushButton[primary="true"]:hover { background: #1A5FB4; }
+QPushButton[primary="true"]:pressed { background: #174F99; }
+
+/* ---------- 画布模式条 ---------- */
+QWidget#modeBar { background: #FFFFFF; border: 1px solid #DCE2EA; border-radius: 6px; }
+QWidget#modeBar QToolButton { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 3px 9px; }
+QWidget#modeBar QToolButton:hover { background: #F0F6FF; border-color: #B9D2F0; }
+QWidget#modeBar QToolButton:checked { background: #E3EEFB; border-color: #1F6FD0; color: #154F9E; font-weight: 600; }
+QToolButton[modeBtn="true"] { background: #FFFFFF; border: 1px solid #C9D2DC; border-radius: 4px; padding: 4px 12px; min-height: 20px; }
+QToolButton[modeBtn="true"]:hover { background: #F0F6FF; border-color: #1F6FD0; color: #154F9E; }
+QToolButton[modeBtn="true"]:checked { background: #E3EEFB; border-color: #1F6FD0; color: #154F9E; font-weight: 600; }
+
+/* ---------- 左侧 Tab 与分组卡片 ---------- */
+QTabWidget::pane { border: 1px solid #DCE2EA; border-radius: 6px; background: #FFFFFF; top: -1px; }
+QTabBar { font-size: 13px; }
+QTabBar::tab { background: transparent; color: #5B6B7C; padding: 7px 20px; margin-right: 4px; border: 1px solid transparent; border-bottom: none; border-radius: 5px 5px 0 0; }
+QTabBar::tab:hover { color: #1F6FD0; }
+QTabBar::tab:selected { background: #FFFFFF; color: #1F6FD0; border-color: #DCE2EA; font-weight: 700; }
+QGroupBox { background: #FFFFFF; border: 1px solid #DCE2EA; border-radius: 6px; margin-top: 12px; padding: 6px 4px 4px 4px; font-weight: 700; }
+QGroupBox::title { subcontrol-origin: margin; subcontrol-position: top left; left: 10px; top: 1px; padding: 0 4px; color: #1F6FD0; }
+
+/* ---------- 输入控件 ---------- */
+QLineEdit, QSpinBox, QDoubleSpinBox { background: #FFFFFF; border: 1px solid #C9D2DC; border-radius: 4px; padding: 2px 6px; min-height: 20px; selection-background-color: #B9D2F0; }
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: #1F6FD0; background: #F7FAFF; }
+QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled { background: #F4F6F8; color: #9AA7B4; }
+
+/* ---------- 列表 / 表格 ---------- */
+QListWidget { background: #FFFFFF; border: 1px solid #C9D2DC; border-radius: 4px; padding: 2px; }
+QListWidget::item { padding: 3px 6px; border-radius: 3px; }
+QListWidget::item:hover { background: #F0F6FF; }
+QListWidget::item:selected { background: #D6E7FA; color: #123A66; }
+QTableWidget { background: #FFFFFF; border: 1px solid #C9D2DC; border-radius: 4px; gridline-color: #E7ECF2; alternate-background-color: #F8FAFC; }
+QTableWidget::item:selected { background: #D6E7FA; color: #123A66; }
+QHeaderView::section { background: #F1F4F8; color: #44566B; border: none; border-right: 1px solid #E0E6ED; border-bottom: 1px solid #D5DBE3; padding: 4px 6px; font-weight: 600; }
+
+/* ---------- 画布 / 滚动条 / 分隔条 ---------- */
+QScrollArea#canvasArea { border: 1px solid #C9D2DC; border-radius: 6px; background: #14171B; }
+QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
+QScrollBar::handle:vertical { background: #C4CEDA; border-radius: 5px; min-height: 30px; }
+QScrollBar::handle:vertical:hover { background: #A9B6C4; }
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
+QScrollBar:horizontal { background: transparent; height: 10px; margin: 2px; }
+QScrollBar::handle:horizontal { background: #C4CEDA; border-radius: 5px; min-width: 30px; }
+QScrollBar::handle:horizontal:hover { background: #A9B6C4; }
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal { width: 0; }
+QSplitter::handle { background: #DCE2EA; }
+QSplitter::handle:horizontal { width: 3px; }
+QSplitter::handle:vertical { height: 3px; }
+QSplitter::handle:hover { background: #B9C6D6; }
+
+/* ---------- 状态栏 / 文字徽标 ---------- */
+QStatusBar { background: #FFFFFF; border-top: 1px solid #D5DBE3; }
+QStatusBar QLabel { padding: 0 4px; }
+QLabel#statusPill { color: #FFFFFF; padding: 2px 12px; border-radius: 9px; font-weight: 700; }
+QLabel#statusMsg { color: #22303F; }
+QLabel#timeLabel { color: #44566B; font-weight: 600; }
+QLabel#posLabel { color: #44566B; font-family: "Consolas","JetBrains Mono","Courier New",monospace; }
+QLabel#zoomLabel { color: #44566B; font-weight: 700; padding: 0 6px; }
+QLabel#imgInfo { color: #6B7A8C; }
+QLabel#modeChip { color: #FFFFFF; padding: 2px 10px; border-radius: 4px; font-weight: 700; }
+QLabel#hintText { color: #7A8794; }
+QCheckBox { spacing: 6px; }
+
+/* ---------- 右键菜单 ---------- */
+QMenu { background: #FFFFFF; border: 1px solid #C9D2DC; border-radius: 6px; padding: 4px; }
+QMenu::item { padding: 5px 24px 5px 16px; border-radius: 4px; }
+QMenu::item:selected { background: #E3EEFB; color: #154F9E; }
+QMenu::separator { height: 1px; background: #E4E9EF; margin: 4px 8px; }
+"""
 
 
 def template_fingerprint(params, roi, image, positive_mask, negative_mask, exclusion_zones):
@@ -83,18 +201,125 @@ def sample_gradient(gx, gy, x, y):
     return float(interp(gx)), float(interp(gy))
 
 
+def make_mode_icon(mode: str, size: int = 18) -> QIcon:
+    """为绘图模式绘制 18x18 小图标 (纯 QPainter, 无外部图片依赖)。"""
+    pm = QPixmap(size, size)
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    c = size / 2.0
+    color = QColor(MODES[mode][1])
+    if mode == 'none':
+        # 四向平移箭头
+        pen = QPen(QColor('#5B6B7C'), 1.5)
+        p.setPen(pen)
+        p.drawLine(QPointF(c, 3.0), QPointF(c, size - 3.0))
+        p.drawLine(QPointF(3.0, c), QPointF(size - 3.0, c))
+        for (x1, y1, x2, y2) in ((c, 3.0, c - 2.6, 6.2), (c, 3.0, c + 2.6, 6.2),
+                                 (c, size - 3.0, c - 2.6, size - 6.2), (c, size - 3.0, c + 2.6, size - 6.2),
+                                 (3.0, c, 6.2, c - 2.6), (3.0, c, 6.2, c + 2.6),
+                                 (size - 3.0, c, size - 6.2, c - 2.6), (size - 3.0, c, size - 6.2, c + 2.6)):
+            p.drawLine(QPointF(x1, y1), QPointF(x2, y2))
+    elif mode == 'roi':
+        p.setPen(QPen(color, 2))
+        p.drawRect(QRect(3, 4, size - 6, size - 8))
+        p.setBrush(QBrush(color))
+        for pt in ((3, 4), (size - 4, 4), (3, size - 5), (size - 4, size - 5)):
+            p.drawRect(QRect(pt[0] - 1, pt[1] - 1, 2, 2))
+    elif mode == 'exclude_rect':
+        pen = QPen(color, 2, Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.drawRect(QRect(3, 4, size - 6, size - 8))
+    elif mode == 'exclude_ellipse':
+        pen = QPen(color, 2, Qt.PenStyle.DashLine)
+        p.setPen(pen)
+        p.drawEllipse(QRect(3, 4, size - 6, size - 8))
+    elif mode in ('brush_positive', 'brush_negative'):
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QBrush(QColor(color.red(), color.green(), color.blue(), 70)))
+        p.drawEllipse(QPointF(c, c), 7.0, 7.0)
+        p.setBrush(QBrush(color))
+        p.drawEllipse(QPointF(c, c), 4.0, 4.0)
+    elif mode == 'match_roi':
+        p.setPen(QPen(color, 2))
+        p.drawLine(3, 3, 8, 3); p.drawLine(3, 3, 3, 8)
+        p.drawLine(size - 4, 3, size - 9, 3); p.drawLine(size - 4, 3, size - 4, 8)
+        p.drawLine(3, size - 4, 8, size - 4); p.drawLine(3, size - 4, 3, size - 9)
+        p.drawLine(size - 4, size - 4, size - 9, size - 4); p.drawLine(size - 4, size - 4, size - 4, size - 9)
+        p.setPen(QPen(color, 1, Qt.PenStyle.DotLine))
+        p.drawRect(QRect(5, 5, size - 10, size - 10))
+    p.end()
+    return QIcon(pm)
+
+
+class ImageScrollArea(QScrollArea):
+    """图像画布容器: 支持把图片文件直接拖放进来打开 (画布空白处也可拖放)。
+
+    拖放落地后交给主窗口 open_dropped_image(), 由当前 Tab 决定作为训练图还是测试图。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.main_window = None
+        self.setAcceptDrops(True)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        # 空状态时让画布铺满视口, 空提示文字居中显示
+        lbl = self.widget()
+        if lbl is not None and getattr(lbl, 'original_pixmap', None) is None:
+            lbl.update_pixmap_display()
+
+    @staticmethod
+    def _image_files(md) -> List[str]:
+        if not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(DROP_IMAGE_EXTS)]
+
+    def dragEnterEvent(self, event):
+        if self._image_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event):
+        if self._image_files(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dropEvent(self, event):
+        files = self._image_files(event.mimeData())
+        if files and self.main_window is not None:
+            self.main_window.open_dropped_image(files[0])
+            event.acceptProposedAction()
+
+
 class ZoomableROIImageLabel(QLabel):
+    """可缩放 / 平移 / 绘制 ROI 的图像画布 (交互逻辑与旧版一致, 模式由主窗口统一管理)。
+
+    本控件只负责:
+      - 坐标映射 (标签坐标 <-> 图像坐标);
+      - 滚轮缩放 (以鼠标为锚点) / 左键拖动平移 / 适配窗口与缩放控制;
+      - 一次性绘图 (主ROI / 匹配ROI / 排除区) 与笔刷涂抹事件上报给主窗口。
+    模式切换统一走主窗口 set_drawing_mode(), 保证模式条 / 面板按钮 / 状态提示同步。
+    """
+
     def __init__(self, parent=None):
         super().__init__(parent)
         self.main_window = parent
+        self.scroll_area = None  # 主窗口注入, 供缩放/平移取视口与滚动条
         self.setMouseTracking(True)
         self.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
-        
-        self.drawing_mode = 'none' # 'none', 'roi', 'exclude_rect', 'exclude_ellipse'
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setStyleSheet("background-color: #14171B; color: #98A5B3;")
+
+        self.drawing_mode = 'none'  # 'none' + MODES 各键
         self.is_drawing = False
         self.draw_start_point = QPoint()
         self.draw_end_point = QPoint()
-        
+
         self.zoom_factor = 1.0
         self.original_pixmap = None
         self.panning = False
@@ -106,21 +331,25 @@ class ZoomableROIImageLabel(QLabel):
         self.brush_erase = False     # 当前笔画是否为擦除 (右键)
         self.last_brush_pt = None    # 上一个图像坐标点 (轨迹插值)
 
-    def keyPressEvent(self, event):
-        # Esc 退出涂抹模式
-        if event.key() == Qt.Key.Key_Escape and self.drawing_mode in ('brush_positive', 'brush_negative'):
-            self.main_window.toggle_brush(self.drawing_mode)  # 再次调用 = 退出
-            return
-        super().keyPressEvent(event)
-        
+    # ---------------- 缩放与平移 ----------------
+
     def setPixmap(self, pixmap):
         self.original_pixmap = pixmap
         self.update_pixmap_display()
 
     def update_pixmap_display(self):
+        mw = getattr(self, 'main_window', None)
         if self.original_pixmap is None:
+            # 无图: 铺满视口并绘制空状态提示 (见 paintEvent)
             super().setPixmap(QPixmap())
-            self.setFixedSize(0, 0)
+            if self.scroll_area is not None:
+                vp = self.scroll_area.viewport().size()
+                self.setFixedSize(max(240, vp.width()), max(180, vp.height()))
+            else:
+                self.setFixedSize(0, 0)
+            self.update()
+            if mw is not None and hasattr(mw, 'on_zoom_changed'):
+                mw.on_zoom_changed()
             return
         scaled_pixmap = self.original_pixmap.scaled(
             int(self.original_pixmap.width() * self.zoom_factor),
@@ -130,9 +359,64 @@ class ZoomableROIImageLabel(QLabel):
         )
         super().setPixmap(scaled_pixmap)
         self.setFixedSize(scaled_pixmap.size())
+        if mw is not None and hasattr(mw, 'on_zoom_changed'):
+            mw.on_zoom_changed()
+
+    def apply_zoom(self, factor: float, anchor: Optional[QPoint] = None):
+        """按倍率缩放, 以 anchor (图像坐标) 或视口中心为不动点。"""
+        if self.original_pixmap is None:
+            return
+        old = self.zoom_factor
+        self.zoom_factor = max(0.05, min(self.zoom_factor * factor, 10.0))
+        if self.zoom_factor == old:
+            return
+        self.update_pixmap_display()
+        self._adjust_scroll_after_zoom(anchor)
+
+    def set_zoom(self, factor: float):
+        """直接设置缩放倍率 (以视口中心为不动点)。"""
+        if self.original_pixmap is None:
+            return
+        self.zoom_factor = max(0.05, min(float(factor), 10.0))
+        self.update_pixmap_display()
+        self._adjust_scroll_after_zoom(None)
+
+    def fit_to_window(self):
+        """适配窗口: 整张图刚好放进画布视口 (留少量边距)。"""
+        if self.original_pixmap is None or self.scroll_area is None:
+            return
+        vp = self.scroll_area.viewport().size()
+        iw, ih = self.original_pixmap.width(), self.original_pixmap.height()
+        if iw <= 0 or ih <= 0 or vp.width() <= 24 or vp.height() <= 24:
+            return
+        factor = min((vp.width() - 16) / iw, (vp.height() - 16) / ih)
+        self.zoom_factor = max(0.05, min(factor, 10.0))
+        self.update_pixmap_display()
+        self.scroll_area.horizontalScrollBar().setValue(0)
+        self.scroll_area.verticalScrollBar().setValue(0)
+
+    def _adjust_scroll_after_zoom(self, anchor: Optional[QPoint]):
+        """缩放后调整滚动条, 让不动点 (anchor 图像坐标 / 视口中心) 保持在原位。"""
+        if self.original_pixmap is None or self.scroll_area is None:
+            return
+        view = self.scroll_area.viewport()
+        center = QPoint(view.width() // 2, view.height() // 2)
+        if anchor is None:
+            anchor = self.map_label_point_to_image(center)
+        if anchor is None:
+            return
+        new_label = self.map_image_point_to_label(anchor)
+        if new_label is None:
+            return
+        h_bar = self.scroll_area.horizontalScrollBar()
+        v_bar = self.scroll_area.verticalScrollBar()
+        h_bar.setValue(int(h_bar.value() + new_label.x() - center.x()))
+        v_bar.setValue(int(v_bar.value() + new_label.y() - center.y()))
+
+    # ---------------- 模式与坐标映射 ----------------
 
     def set_drawing_mode(self, mode: str):
-        """设置当前的绘图模式并更新光标。"""
+        """仅切换本控件的光标与模式字段; 完整的模式切换入口在主窗口。"""
         self.drawing_mode = mode
         if mode != 'none':
             self.setCursor(Qt.CursorShape.CrossCursor)
@@ -146,7 +430,7 @@ class ZoomableROIImageLabel(QLabel):
         img_x = int(label_point.x() * (self.original_pixmap.width() / scaled_pixmap_width))
         img_y = int(label_point.y() * (self.original_pixmap.height() / scaled_pixmap_height))
         return QPoint(img_x, img_y)
-    
+
     def map_image_point_to_label(self, image_point):
         if self.original_pixmap is None or self.pixmap().isNull() or self.original_pixmap.width() == 0: return None
         scaled_pixmap_width = self.pixmap().width()
@@ -154,27 +438,29 @@ class ZoomableROIImageLabel(QLabel):
         label_x = int(image_point.x() * (scaled_pixmap_width / self.original_pixmap.width()))
         label_y = int(image_point.y() * (scaled_pixmap_height / self.original_pixmap.height()))
         return QPoint(label_x, label_y)
-    
+
+    # ---------------- 事件 ----------------
+
+    def keyPressEvent(self, event):
+        # Esc 退出当前绘图模式 (任意模式, 统一走主窗口)
+        if event.key() == Qt.Key.Key_Escape and self.drawing_mode != 'none':
+            if self.main_window is not None:
+                self.main_window.set_drawing_mode('none')
+            return
+        super().keyPressEvent(event)
+
     def wheelEvent(self, event):
-        old_zoom_factor = self.zoom_factor
-        mouse_on_label = event.position().toPoint() 
-        if event.angleDelta().y() > 0: self.zoom_factor *= 1.1
-        else: self.zoom_factor /= 1.1
-        self.zoom_factor = max(0.05, min(self.zoom_factor, 10.0))
-        if self.zoom_factor != old_zoom_factor:
-            mouse_on_image_before_zoom = self.map_label_point_to_image(mouse_on_label)
-            self.update_pixmap_display()
-            if mouse_on_image_before_zoom is not None:
-                new_mouse_on_label = self.map_image_point_to_label(mouse_on_image_before_zoom)
-                scroll_area = self.parent().parent()
-                if isinstance(scroll_area, QScrollArea):
-                    h_bar = scroll_area.horizontalScrollBar(); v_bar = scroll_area.verticalScrollBar()
-                    h_bar.setValue(int(h_bar.value() + new_mouse_on_label.x() - mouse_on_label.x()))
-                    v_bar.setValue(int(v_bar.value() + new_mouse_on_label.y() - mouse_on_label.y()))
-            self.update()
-            
+        if self.original_pixmap is None:
+            return
+        delta = event.angleDelta().y()
+        if delta == 0:
+            return
+        # 以鼠标所在图像点为不动点缩放 (与旧版一致的手感)
+        self.apply_zoom(1.1 if delta > 0 else 1 / 1.1,
+                        anchor=self.map_label_point_to_image(event.position().toPoint()))
+
     def mousePressEvent(self, event):
-        if self.drawing_mode in ('brush_positive', 'brush_negative'):
+        if self.drawing_mode in BRUSH_MODES:
             img_pt = self.map_label_point_to_image(event.position().toPoint())
             if img_pt is not None:
                 self.brushing = True
@@ -211,54 +497,67 @@ class ZoomableROIImageLabel(QLabel):
         elif self.panning and event.buttons() & Qt.MouseButton.LeftButton:
             delta = event.position().toPoint() - self.last_mouse_pos
             self.last_mouse_pos = event.position().toPoint()
-            scroll_area = self.parent().parent()
-            if isinstance(scroll_area, QScrollArea):
-                h_bar, v_bar = scroll_area.horizontalScrollBar(), scroll_area.verticalScrollBar()
+            if self.scroll_area is not None:
+                h_bar, v_bar = self.scroll_area.horizontalScrollBar(), self.scroll_area.verticalScrollBar()
                 h_bar.setValue(h_bar.value() - delta.x())
                 v_bar.setValue(v_bar.value() - delta.y())
 
     def mouseReleaseEvent(self, event):
-        if self.drawing_mode in ('brush_positive', 'brush_negative'):
-            # 涂抹是持续模式: 一次笔画结束不退出, 直到 Esc / 切换按钮
+        if self.drawing_mode in BRUSH_MODES:
+            # 涂抹是持续模式: 一次笔画结束不退出, 直到 Esc / 再点按钮
             self.brushing = False
             self.last_brush_pt = None
             return
         if self.is_drawing and event.button() == Qt.MouseButton.LeftButton:
             start_img_pt = self.map_label_point_to_image(self.draw_start_point)
             end_img_pt = self.map_label_point_to_image(self.draw_end_point)
-            
+
             if start_img_pt is not None and end_img_pt is not None:
                 rect_in_image_coords = QRect(start_img_pt, end_img_pt).normalized()
-                
+
                 if self.drawing_mode == 'roi':
                     self.main_window.set_main_roi(rect_in_image_coords)
                 elif self.drawing_mode == 'match_roi':
                     self.main_window.set_match_roi(rect_in_image_coords)
-                elif self.drawing_mode in ['exclude_rect', 'exclude_ellipse']:
+                elif self.drawing_mode in ('exclude_rect', 'exclude_ellipse'):
                     if self.main_window.roi_rect:
                         main_roi_tl = self.main_window.roi_rect.topLeft()
                         relative_rect = rect_in_image_coords.translated(-main_roi_tl)
                         self.main_window.add_exclusion_zone(self.drawing_mode, relative_rect.getRect())
                     else:
                         self.main_window.update_status("请先设置主ROI区域", "fail")
-            
+
             self.is_drawing = False
-            self.set_drawing_mode('none')
-            self.update() # 触发重绘
-            
+            # 一次性绘图完成: 统一回到平移模式 (同步模式条与面板按钮)
+            self.main_window.set_drawing_mode('none')
+            self.update()
+
         elif self.panning and event.button() == Qt.MouseButton.LeftButton:
             self.panning = False
             self.setCursor(Qt.CursorShape.OpenHandCursor)
-            
+
     def leaveEvent(self, event): self.main_window.update_status_bar_pos(None, None)
-    
+
     def paintEvent(self, event):
         super().paintEvent(event)
         painter = QPainter(self)
-        
+
+        # 0. 空状态提示 (未加载任何图像时)
+        if self.original_pixmap is None or self.original_pixmap.isNull():
+            painter.setPen(QColor('#8FA1B3'))
+            font = QFont()
+            font.setPointSize(11)
+            painter.setFont(font)
+            painter.drawText(self.rect(),
+                             Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap,
+                             '将图像文件直接拖到此处打开\n(训练 Tab = 训练图, 匹配 Tab = 测试图)\n'
+                             '或点击左上角「打开训练图 / 打开测试图」')
+            painter.end()
+            return
+
         # 1. 绘制主ROI (绿色)
         if self.main_window.roi_rect and not self.main_window.roi_rect.isNull():
-            pen = QPen(Qt.GlobalColor.green, 2, Qt.PenStyle.SolidLine)
+            pen = QPen(QColor('#2FA36B'), 2, Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             start_point_scaled = self.map_image_point_to_label(self.main_window.roi_rect.topLeft())
             end_point_scaled = self.map_image_point_to_label(self.main_window.roi_rect.bottomRight())
@@ -267,7 +566,7 @@ class ZoomableROIImageLabel(QLabel):
 
         # 2. 绘制匹配ROI (橙色实线, 匹配时只在该区域内找目标)
         if self.main_window.match_roi_rect and not self.main_window.match_roi_rect.isNull():
-            pen = QPen(QColor(255, 165, 0), 2, Qt.PenStyle.SolidLine)
+            pen = QPen(QColor('#E8853A'), 2, Qt.PenStyle.SolidLine)
             painter.setPen(pen)
             start_scaled = self.map_image_point_to_label(self.main_window.match_roi_rect.topLeft())
             end_scaled = self.map_image_point_to_label(self.main_window.match_roi_rect.bottomRight())
@@ -281,13 +580,13 @@ class ZoomableROIImageLabel(QLabel):
             brush = QBrush(QColor(255, 0, 0, 100))
             painter.setPen(pen)
             painter.setBrush(brush)
-            
+
             main_roi_tl = self.main_window.roi_rect.topLeft()
-            
+
             for zone in self.main_window.exclusion_zones:
                 zone_rect_relative = QRect(*zone['rect'])
                 zone_rect_global = zone_rect_relative.translated(main_roi_tl)
-                
+
                 start_scaled = self.map_image_point_to_label(zone_rect_global.topLeft())
                 end_scaled = self.map_image_point_to_label(zone_rect_global.bottomRight())
 
@@ -305,7 +604,7 @@ class ZoomableROIImageLabel(QLabel):
             painter.setPen(pen)
             painter.setBrush(Qt.BrushStyle.NoBrush)
             rect = QRect(self.draw_start_point, self.draw_end_point)
-            if self.drawing_mode in ['roi', 'exclude_rect']:
+            if self.drawing_mode in ('roi', 'exclude_rect'):
                 painter.drawRect(rect)
             elif self.drawing_mode == 'exclude_ellipse':
                 painter.drawEllipse(rect)
@@ -322,152 +621,354 @@ class ZoomableROIImageLabel(QLabel):
             if tl_scaled is not None and br_scaled is not None:
                 painter.drawImage(QRect(tl_scaled, br_scaled).normalized(), qimg)
 
+        painter.end()
+
 
 class TemplateMatchingApp(QMainWindow):
+    """主窗口: 布局与交互重构版 (业务逻辑与旧版一致)。
+
+    布局:
+      [主工具栏] 打开训练图 | 打开测试图 | 运行(训练/匹配) | 适配 | 1:1 | + - | 缩放% ... 关闭
+      [左栏 Tab: 模板训练 / 模板匹配 (步骤化卡片)]  |  [模式条 + 画布 / 结果表 (垂直分隔)]
+      [状态栏] 状态灯 | 最近消息 ... 耗时 | X/Y/VAL
+    """
+
+    RESULTS_TABLE_HEADERS = ["#", "类别", "得分", "中心X", "中心Y", "角度(°)", "尺度", "模板ID", "特征点", "ICP内点率", "重叠度"]
+
     def __init__(self):
         super().__init__()
         self.setWindowTitle("多类别模板匹配应用程序")
+        self.setStyleSheet(APP_STYLE)
+        self.setGeometry(80, 60, 1440, 900)
+        self.setMinimumSize(1080, 700)
 
         # 涂抹掩码状态 (ROI 尺寸 uint8, 0/255):
         #   positive_mask: 识别区(正向) - 非0处才参与特征提取, 未涂=屏蔽; None=未使用(整 ROI 参与)
-        #   negative_mask: 排除区(负向) - 非0处排除特征点, 未涂=参与
+        #   negative_mask: 排除区(负向) - 非0处排除特征点(干扰点), 未涂=参与
         self.positive_mask = None
         self.negative_mask = None
-        self.setGeometry(100, 100, 1200, 800)
+
         self.train_image, self.test_image, self.current_cv_image, self.original_image_for_display, self.roi_rect = None, None, None, None, None
-        self.exclusion_zones = [] # 存储 {'type': str, 'rect': [x, y, w, h]}
-        self.match_roi_rect = None # 匹配阶段的有效区域 (对应 MatchParams.masks)
+        self.exclusion_zones = []   # 存储 {'type': str, 'rect': [x, y, w, h]}
+        self.match_roi_rect = None  # 匹配阶段的有效区域 (对应 MatchParams.masks)
         self.matcher = Matcher()
-        self.match_results = []     # 最近一次匹配的全部结果 (结果表格数据源)
+        self.match_results = []      # 最近一次匹配的全部结果 (结果表格数据源)
         self.match_base_image = None # 叠加前的原始测试图, 用于表格选中时重绘高亮
-        self.highlight_index = -1   # 表格中被选中、需要在图上高亮的结果下标
+        self.highlight_index = -1    # 表格中被选中、需要在图上高亮的结果下标
         self.class_color_map = {}
-        # 模板管理器条目: [{'class_id', 'path', 'train_params', 'roi', 'train_image'}]
-        # class_id -> path 的映射用于"删除单个类别"时 clear + 重装其余类别
+        # 模板管理器条目: [{'class_id', 'path', 'train_params', 'roi', 'train_image', ...}]
         self.template_entries = []
         self.template_paths = {}
         self.template_gradients = {}   # class_id -> (gx, gy)，极性校验用
         self.timer = QTimer(self); self.timer.timeout.connect(self.update_runtime); self.start_time = None
+
         self.init_ui()
 
+    # ==================================================================
+    # UI 构建
+    # ==================================================================
+
     def init_ui(self):
-        main_widget = QWidget(); self.setCentralWidget(main_widget); v_layout = QVBoxLayout(main_widget)
-        main_layout = QHBoxLayout()
-        self.create_left_panel(main_layout)
-        self.create_right_panel(main_layout)
-        self.create_bottom_panel()
-        v_layout.addLayout(main_layout); v_layout.addLayout(self.bottom_layout)
-        self.status_bar = QStatusBar(); self.setStatusBar(self.status_bar)
-        self.pos_label = QLabel("X:---- Y:---- | VAL:---"); self.status_bar.addPermanentWidget(self.pos_label)
-        
-    def create_left_panel(self, parent_layout):
-        left_widget = QWidget(); left_layout = QVBoxLayout(left_widget)
+        main_widget = QWidget()
+        self.setCentralWidget(main_widget)
+        v_layout = QVBoxLayout(main_widget)
+        v_layout.setContentsMargins(0, 0, 0, 0)
+        v_layout.setSpacing(0)
+
+        self._create_toolbar()
+        v_layout.addWidget(self.toolbar)
+
+        # 模式条先于两个 Tab 创建: Tab 内的区域按钮要通过 setDefaultAction 引用这里的 QAction
+        self.mode_bar = self._create_mode_bar()
+
+        body = QWidget()
+        body_layout = QHBoxLayout(body)
+        body_layout.setContentsMargins(10, 10, 10, 8)
+        body_layout.setSpacing(0)
+
+        # 左右可拖动分隔: 左参数面板 | 右画布区
+        self.body_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.body_splitter.setChildrenCollapsible(False)
+        self.body_splitter.setHandleWidth(6)
+
+        # --- 左栏: 训练 / 匹配两个 Tab ---
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 6, 0)
         self.tabs = QTabWidget()
         self.train_tab = self.create_train_tab()
         self.match_tab = self.create_match_tab()
-        self.tabs.addTab(self.train_tab, "模板训练"); self.tabs.addTab(self.match_tab, "模板匹配")
-        left_layout.addWidget(self.tabs); left_widget.setFixedWidth(400); parent_layout.addWidget(left_widget)
+        self.tabs.addTab(self.train_tab, "模板训练")
+        self.tabs.addTab(self.match_tab, "模板匹配")
+        self.tabs.currentChanged.connect(lambda _i: self._update_run_button())
+        left_layout.addWidget(self.tabs)
+        left.setMinimumWidth(400)
+        left.setMaximumWidth(620)
 
-    def create_right_panel(self, parent_layout):
-        right_widget = QWidget(); right_layout = QVBoxLayout(right_widget)
-        self.image_label = ZoomableROIImageLabel(self); self.image_label.setStyleSheet("background-color: black;")
-        self.scroll_area = QScrollArea(); self.scroll_area.setWidgetResizable(False); self.scroll_area.setWidget(self.image_label); self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.scroll_area.setMinimumHeight(200)
-        right_layout.addWidget(self.scroll_area)
-        # 匹配结果表格: 图片预览控件的下方
-        right_layout.addWidget(self.create_results_table())
-        parent_layout.addWidget(right_widget)
+        # --- 右栏: 模式条 + (画布 / 结果表) 垂直分隔 ---
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(6, 0, 0, 0)
+        right_layout.setSpacing(6)
+        right_layout.addWidget(self.mode_bar)
 
-    RESULTS_TABLE_HEADERS = ["#", "类别", "得分", "中心X", "中心Y", "角度(°)", "尺度", "模板ID", "特征点", "ICP内点率", "重叠度"]
+        self.image_label = ZoomableROIImageLabel(self)
+        self.scroll_area = ImageScrollArea()
+        self.scroll_area.setObjectName("canvasArea")
+        self.scroll_area.main_window = self
+        self.image_label.scroll_area = self.scroll_area  # 画布经此引用取视口/滚动条
+        self.scroll_area.setWidgetResizable(False)
+        self.scroll_area.setWidget(self.image_label)
+        self.scroll_area.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.scroll_area.setMinimumHeight(240)
 
-    def create_results_table(self):
-        self.results_table = QTableWidget(0, len(self.RESULTS_TABLE_HEADERS))
-        self.results_table.setHorizontalHeaderLabels(self.RESULTS_TABLE_HEADERS)
-        self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.results_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.results_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-        self.results_table.setAlternatingRowColors(True)
-        self.results_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.results_table.verticalHeader().setVisible(False)
-        self.results_table.doubleClicked.connect(self.copy_row_to_clipboard)
-        hh = self.results_table.horizontalHeader()
-        for col in range(len(self.RESULTS_TABLE_HEADERS)):
-            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
-        last = len(self.RESULTS_TABLE_HEADERS) - 1
-        hh.setSectionResizeMode(last, QHeaderView.ResizeMode.Stretch)
-        # 点击表格行 -> 在预览图上高亮对应目标
-        self.results_table.itemSelectionChanged.connect(self.on_result_row_selected)
-        self.results_table.setFixedHeight(110)  # 高度随结果条数自适应, 见 _fit_table_height
+        self.view_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.view_splitter.setChildrenCollapsible(False)
+        self.view_splitter.setHandleWidth(6)
+        self.view_splitter.addWidget(self.scroll_area)
+        self.view_splitter.addWidget(self.create_results_table())
+        self.view_splitter.setStretchFactor(0, 1)
+        self.view_splitter.setStretchFactor(1, 0)
+        self.view_splitter.setSizes([640, 210])
+        right_layout.addWidget(self.view_splitter)
 
-        group = QGroupBox("匹配结果表 (0)")
-        vbox = QVBoxLayout(group); vbox.setContentsMargins(4, 4, 4, 4); vbox.addWidget(self.results_table)
-        group.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Maximum)
-        self.results_group = group
-        return group
+        self.body_splitter.addWidget(left)
+        self.body_splitter.addWidget(right)
+        self.body_splitter.setStretchFactor(0, 0)
+        self.body_splitter.setStretchFactor(1, 1)
+        self.body_splitter.setSizes([432, 1000])
+        body_layout.addWidget(self.body_splitter)
+        v_layout.addWidget(body, 1)
 
-    def _fit_table_height(self):
-        """表格高度自适应行数 (100~320px), 多余空间留给上方预览图。"""
-        rows = self.results_table.rowCount()
-        if rows == 0:
-            h = 110
-        else:
-            h = self.results_table.horizontalHeader().height() + 2 * self.results_table.frameWidth()
-            h += sum(self.results_table.rowHeight(r) for r in range(rows)) + 6
-        self.results_table.setFixedHeight(max(110, min(h, 320)))
+        self._create_status_bar()
+        self._update_run_button()
+        self._update_mode_hint('none')
+        # 首次布局后让空画布铺满视口并绘制拖放提示
+        QTimer.singleShot(0, self.image_label.update_pixmap_display)
 
-    def create_bottom_panel(self):
-        self.bottom_layout = QHBoxLayout()
-        self.run_button = QPushButton("运行"); self.run_button.clicked.connect(self.run_process)
-        self.close_button = QPushButton("关闭应用"); self.close_button.clicked.connect(self.close)
-        self.bottom_layout.addStretch(); self.bottom_layout.addWidget(QLabel("耗时:"))
-        self.time_label = QLabel("0.00s"); self.bottom_layout.addWidget(self.time_label)
-        self.status_indicator = QLabel("READY"); self.status_indicator.setStyleSheet("background-color: lightgray; color: black; padding: 2px 10px; border-radius: 3px;")
-        self.bottom_layout.addWidget(self.status_indicator); self.bottom_layout.addSpacing(20)
-        self.bottom_layout.addWidget(self.run_button); self.bottom_layout.addWidget(self.close_button)
+    def _create_toolbar(self):
+        """顶部主工具栏: 图像源 / 运行 / 缩放控制 / 关闭。"""
+        self.toolbar = QToolBar("主工具栏")
+        self.toolbar.setMovable(False)
+        self.toolbar.setFloatable(False)
+        self.toolbar.setIconSize(QSize(16, 16))
+        self.toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        style = self.style()
+
+        self.act_open_train = QAction(style.standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton), "打开训练图", self)
+        self.act_open_train.setToolTip("选择训练图像 (也可把图片直接拖放到画布)")
+        self.act_open_train.triggered.connect(lambda: self.load_image('train'))
+        self.act_open_test = QAction(style.standardIcon(QStyle.StandardPixmap.SP_DialogOpenButton), "打开测试图", self)
+        self.act_open_test.setToolTip("选择测试图像 (也可把图片直接拖放到画布)")
+        self.act_open_test.triggered.connect(lambda: self.load_image('test'))
+        self.toolbar.addAction(self.act_open_train)
+        self.toolbar.addAction(self.act_open_test)
+        self.toolbar.addSeparator()
+
+        # 「运行」按钮: 随当前 Tab 显示将要执行的动作, 不再有隐藏语义
+        self.run_button = QPushButton("运行训练")
+        self.run_button.setProperty("primary", True)
+        self.run_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.run_button.setToolTip("执行当前 Tab 的动作: 模板训练 Tab = 训练模板, 模板匹配 Tab = 开始匹配")
+        self.run_button.clicked.connect(self.run_process)
+        self.toolbar.addWidget(self.run_button)
+        self.toolbar.addSeparator()
+
+        # 缩放控制
+        self.act_fit = QAction("适配窗口", self)
+        self.act_fit.setToolTip("缩放到整张图刚好放进画布")
+        self.act_fit.triggered.connect(self.image_label_fit)
+        self.act_100 = QAction("1:1", self)
+        self.act_100.setToolTip("按原始像素尺寸显示 (100%)")
+        self.act_100.triggered.connect(self.image_label_actual_size)
+        self.act_zoom_in = QAction("+", self)
+        self.act_zoom_in.setToolTip("放大 (滚轮也可缩放)")
+        self.act_zoom_in.triggered.connect(lambda: self.image_label.apply_zoom(1.25))
+        self.act_zoom_out = QAction("-", self)
+        self.act_zoom_out.setToolTip("缩小 (滚轮也可缩放)")
+        self.act_zoom_out.triggered.connect(lambda: self.image_label.apply_zoom(1 / 1.25))
+        self.toolbar.addAction(self.act_fit)
+        self.toolbar.addAction(self.act_100)
+        self.toolbar.addAction(self.act_zoom_in)
+        self.toolbar.addAction(self.act_zoom_out)
+        self.zoom_label = QLabel("100%")
+        self.zoom_label.setObjectName("zoomLabel")
+        self.zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.zoom_label.setFixedWidth(54)
+        self.toolbar.addWidget(self.zoom_label)
+
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.toolbar.addWidget(spacer)
+
+        self.close_button = QPushButton("关闭应用")
+        self.close_button.clicked.connect(self.close)
+        self.toolbar.addWidget(self.close_button)
+
+    def _create_mode_bar(self):
+        """画布上方模式条: 七个互斥绘图模式 + 笔刷直径 + 当前模式提示。
+
+        面板里的「创建主ROI / 排除矩形 / ...」按钮通过 setDefaultAction 共用这里的
+        QAction, 两处按钮状态永远一致。
+        """
+        bar = QWidget()
+        bar.setObjectName("modeBar")
+        bar.setMinimumHeight(34)
+        h = QHBoxLayout(bar)
+        h.setContentsMargins(8, 4, 8, 4)
+        h.setSpacing(4)
+
+        self.mode_actions = {}
+        self._mode_group = QActionGroup(self)
+        self._mode_group.setExclusive(True)
+        for mode in ('none', 'roi', 'exclude_rect', 'exclude_ellipse',
+                     'brush_positive', 'brush_negative', 'match_roi'):
+            label, _color, hint = MODES[mode]
+            act = QAction(make_mode_icon(mode), label, self)
+            act.setCheckable(True)
+            act.setChecked(mode == 'none')
+            act.setToolTip(f"{label}: {hint}" + (" | Esc 退出" if mode != 'none' else ""))
+            act.triggered.connect(lambda _checked, m=mode: self.set_drawing_mode(m))
+            self._mode_group.addAction(act)
+            self.mode_actions[mode] = act
+            btn = QToolButton()
+            btn.setDefaultAction(act)
+            btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            h.addWidget(btn)
+
+        h.addSpacing(8)
+        self.brush_size_label = QLabel("笔刷")
+        self.brush_size_label.setObjectName("hintText")
+        self.brush_size_spin = QSpinBox()
+        self.brush_size_spin.setRange(2, 200)
+        self.brush_size_spin.setValue(20)
+        self.brush_size_spin.setFixedWidth(64)
+        self.brush_size_spin.setToolTip("笔刷直径 (像素), 仅涂抹模式可用")
+        self.brush_size_label.setVisible(False)
+        self.brush_size_spin.setVisible(False)
+        h.addWidget(self.brush_size_label)
+        h.addWidget(self.brush_size_spin)
+
+        h.addStretch()
+        self.mode_chip = QLabel(MODES['none'][0])
+        self.mode_chip.setObjectName("modeChip")
+        self.mode_hint = QLabel(MODES['none'][2])
+        self.mode_hint.setObjectName("hintText")
+        h.addWidget(self.mode_chip)
+        h.addWidget(self.mode_hint)
+        return bar
+
+    def _create_status_bar(self):
+        """状态栏: 状态灯 + 常驻消息 | 耗时 + 坐标取色。"""
+        self.status_bar = QStatusBar()
+        self.setStatusBar(self.status_bar)
+        self.status_pill = QLabel("READY")
+        self.status_pill.setObjectName("statusPill")
+        self.status_msg = QLabel("就绪 - 加载训练图后按 ①②③④ 步骤操作")
+        self.status_msg.setObjectName("statusMsg")
+        self.status_bar.addWidget(self.status_pill)
+        self.status_bar.addWidget(self.status_msg, 1)
+        self.time_label = QLabel("耗时 0.00s")
+        self.time_label.setObjectName("timeLabel")
+        self.pos_label = QLabel("X:---- Y:---- | VAL:---")
+        self.pos_label.setObjectName("posLabel")
+        self.status_bar.addPermanentWidget(self.time_label)
+        self.status_bar.addPermanentWidget(self.pos_label)
+
+    # ------------------------------------------------------------------
+    # 左侧面板: 训练 Tab (步骤化卡片)
+    # ------------------------------------------------------------------
 
     def create_train_tab(self):
-        tab = QWidget(); layout = QVBoxLayout(tab)
-        
-        img_source_group = QGroupBox("1. 图像源设置"); img_source_layout = QVBoxLayout(img_source_group)
-        self.btn_load_train_img = QPushButton("加载训练图"); self.btn_load_train_img.clicked.connect(lambda: self.load_image('train'))
-        img_source_layout.addWidget(self.btn_load_train_img); layout.addWidget(img_source_group)
-        
-        roi_group = QGroupBox("2. 区域设置"); roi_layout = QVBoxLayout(roi_group)
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        # ① 图像源
+        img_source_group = QGroupBox("① 图像源")
+        img_source_layout = QVBoxLayout(img_source_group)
+        img_source_layout.setSpacing(6)
+        self.btn_load_train_img = QPushButton("加载训练图…")
+        self.btn_load_train_img.setToolTip("选择用于制作模板的图像 (也可直接拖放到画布)")
+        self.btn_load_train_img.clicked.connect(lambda: self.load_image('train'))
+        self.img_info_train = QLabel("未加载训练图")
+        self.img_info_train.setObjectName("imgInfo")
+        self.img_info_train.setWordWrap(True)
+        img_source_layout.addWidget(self.btn_load_train_img)
+        img_source_layout.addWidget(self.img_info_train)
+        layout.addWidget(img_source_group)
+
+        # ② 区域与涂抹
+        roi_group = QGroupBox("② 区域与涂抹")
+        roi_layout = QVBoxLayout(roi_group)
+        roi_layout.setSpacing(6)
         main_roi_layout = QHBoxLayout()
-        self.btn_create_roi = QPushButton("1. 创建主ROI"); self.btn_create_roi.clicked.connect(self.start_roi_drawing)
-        self.btn_clear_roi = QPushButton("清除主ROI"); self.btn_clear_roi.clicked.connect(self.clear_roi)
-        main_roi_layout.addWidget(self.btn_create_roi); main_roi_layout.addWidget(self.btn_clear_roi)
+        main_roi_layout.setSpacing(6)
+        self.btn_create_roi = QToolButton()
+        self.btn_create_roi.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_create_roi.setProperty("modeBtn", True)
+        self.btn_create_roi.setDefaultAction(self.mode_actions['roi'])
+        self.btn_create_roi.setToolTip("在训练图上拖动框选特征提取区域")
+        self.btn_clear_roi = QPushButton("清除主ROI")
+        self.btn_clear_roi.clicked.connect(self.clear_roi)
+        main_roi_layout.addWidget(self.btn_create_roi)
+        main_roi_layout.addWidget(self.btn_clear_roi)
         roi_layout.addLayout(main_roi_layout)
+
         exclusion_layout = QHBoxLayout()
-        self.btn_add_exclude_rect = QPushButton("2. 添加排除矩形"); self.btn_add_exclude_rect.clicked.connect(lambda: self.start_exclusion_drawing('exclude_rect'))
-        self.btn_add_exclude_ellipse = QPushButton("3. 添加排除椭圆"); self.btn_add_exclude_ellipse.clicked.connect(lambda: self.start_exclusion_drawing('exclude_ellipse'))
-        exclusion_layout.addWidget(self.btn_add_exclude_rect); exclusion_layout.addWidget(self.btn_add_exclude_ellipse)
+        exclusion_layout.setSpacing(6)
+        self.btn_add_exclude_rect = QToolButton()
+        self.btn_add_exclude_rect.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_add_exclude_rect.setProperty("modeBtn", True)
+        self.btn_add_exclude_rect.setDefaultAction(self.mode_actions['exclude_rect'])
+        self.btn_add_exclude_ellipse = QToolButton()
+        self.btn_add_exclude_ellipse.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_add_exclude_ellipse.setProperty("modeBtn", True)
+        self.btn_add_exclude_ellipse.setDefaultAction(self.mode_actions['exclude_ellipse'])
+        self.btn_clear_exclusions = QPushButton("清除所有排除区")
+        self.btn_clear_exclusions.clicked.connect(self.clear_exclusion_zones)
+        exclusion_layout.addWidget(self.btn_add_exclude_rect)
+        exclusion_layout.addWidget(self.btn_add_exclude_ellipse)
+        exclusion_layout.addWidget(self.btn_clear_exclusions)
         roi_layout.addLayout(exclusion_layout)
-        self.btn_clear_exclusions = QPushButton("清除所有排除区"); self.btn_clear_exclusions.clicked.connect(self.clear_exclusion_zones)
-        roi_layout.addWidget(self.btn_clear_exclusions)
-        # 笔刷涂抹: 两种模式 (左键涂抹 / 右键擦除 / Esc 退出)
+
         brush_layout = QHBoxLayout()
-        self.btn_brush_positive = QPushButton("涂抹识别区 (绿)")
-        self.btn_brush_positive.setCheckable(True)
+        brush_layout.setSpacing(6)
+        self.btn_brush_positive = QToolButton()
+        self.btn_brush_positive.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_brush_positive.setProperty("modeBtn", True)
+        self.btn_brush_positive.setDefaultAction(self.mode_actions['brush_positive'])
         self.btn_brush_positive.setToolTip(
-            "正向涂抹模式: 涂过的区域才参与特征提取, 未涂抹区域全部屏蔽。\n左键涂抹, 右键擦除, Esc 或再点本按钮退出")
-        self.btn_brush_positive.clicked.connect(lambda: self.toggle_brush('brush_positive'))
-        self.btn_brush_negative = QPushButton("涂抹排除区 (红)")
-        self.btn_brush_negative.setCheckable(True)
+            "正向涂抹模式: 涂过的区域才参与特征提取, 未涂抹区域全部屏蔽。\n"
+            "进入后可用画布上方「笔刷」调节直径; 左键涂抹, 右键擦除, Esc 退出")
+        self.btn_brush_negative = QToolButton()
+        self.btn_brush_negative.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_brush_negative.setProperty("modeBtn", True)
+        self.btn_brush_negative.setDefaultAction(self.mode_actions['brush_negative'])
         self.btn_brush_negative.setToolTip(
-            "负向涂抹模式: 涂过的区域排除特征点(干扰点), 未涂抹区域全部参与。\n左键涂抹, 右键擦除, Esc 或再点本按钮退出")
-        self.btn_brush_negative.clicked.connect(lambda: self.toggle_brush('brush_negative'))
-        self.brush_size_spin = QSpinBox(); self.brush_size_spin.setRange(2, 200); self.brush_size_spin.setValue(20)
-        self.brush_size_spin.setToolTip("笔刷直径 (像素)")
-        self.btn_clear_brush = QPushButton("清除涂抹"); self.btn_clear_brush.clicked.connect(self.clear_brush_masks)
-        brush_layout.addWidget(self.btn_brush_positive); brush_layout.addWidget(self.btn_brush_negative)
-        brush_layout.addWidget(QLabel("笔刷:")); brush_layout.addWidget(self.brush_size_spin)
+            "负向涂抹模式: 涂过的区域排除特征点(干扰点), 未涂抹区域全部参与。\n"
+            "进入后可用画布上方「笔刷」调节直径; 左键涂抹, 右键擦除, Esc 退出")
+        self.btn_clear_brush = QPushButton("清除涂抹")
+        self.btn_clear_brush.clicked.connect(self.clear_brush_masks)
+        brush_layout.addWidget(self.btn_brush_positive)
+        brush_layout.addWidget(self.btn_brush_negative)
         brush_layout.addWidget(self.btn_clear_brush)
         roi_layout.addLayout(brush_layout)
+
+        roi_tip = QLabel("排除区相对主ROI定位; 涂抹模式: 左键涂 / 右键擦 / Esc 退出")
+        roi_tip.setObjectName("imgInfo")
+        roi_tip.setWordWrap(True)
+        roi_layout.addWidget(roi_tip)
         layout.addWidget(roi_group)
-        
-        create_group = QGroupBox("3. 模板创建参数"); create_layout = QFormLayout(create_group)
-        self.class_id_input = QLineEdit("template_model"); self.class_id_input.setPlaceholderText("为模板指定一个类别名称")
+
+        # ③ 训练参数
+        create_group = QGroupBox("③ 训练参数")
+        create_layout = QFormLayout(create_group)
+        create_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        create_layout.setVerticalSpacing(6)
+        create_layout.setHorizontalSpacing(10)
+
         self.create_angle_start = QSpinBox(); self.create_angle_start.setRange(-180, 180); self.create_angle_start.setValue(-10)
         self.create_angle_extent = QSpinBox(); self.create_angle_extent.setRange(0, 360); self.create_angle_extent.setValue(10)
         self.create_angle_step = QDoubleSpinBox(); self.create_angle_step.setRange(0.1, 10.0); self.create_angle_step.setValue(2.0); self.create_angle_step.setSingleStep(0.1)
@@ -481,12 +982,18 @@ class TemplateMatchingApp(QMainWindow):
         self.create_strong_thresh.setToolTip("训练侧阈值: 只决定训练图上哪些点成为模板特征点; 不参与场景响应图")
         self.pyramid_levels_input = QLineEdit("4,8"); self.pyramid_levels_input.setPlaceholderText("每层位移容差T(>=4), 逗号分隔, 例如: 4,8")
         self.pyramid_levels_input.setToolTip("金字塔每层的位移容差 T，逗号分隔（默认 4,8）。\n每层不得小于 4，最多 8 层；改后需重新训练模板才会生效。")
-        create_layout.addRow("类别名称 (Class ID):", self.class_id_input)
-        create_layout.addRow("起始角度:", self.create_angle_start); create_layout.addRow("扩展角度:", self.create_angle_extent)
-        create_layout.addRow("角度步长:", self.create_angle_step); create_layout.addRow("起始尺度:", self.create_scale_start)
-        create_layout.addRow("结束尺度:", self.create_scale_end); create_layout.addRow("尺度步长:", self.create_scale_step)
-        create_layout.addRow("特征点数量:", self.create_feature_num); create_layout.addRow("弱阈值:", self.create_weak_thresh)
-        create_layout.addRow("强阈值:", self.create_strong_thresh); create_layout.addRow("金字塔容差 (T):", self.pyramid_levels_input)
+
+        create_layout.addRow("起始角度:", self.create_angle_start)
+        create_layout.addRow("扩展角度:", self.create_angle_extent)
+        create_layout.addRow("角度步长:", self.create_angle_step)
+        create_layout.addRow("起始尺度:", self.create_scale_start)
+        create_layout.addRow("结束尺度:", self.create_scale_end)
+        create_layout.addRow("尺度步长:", self.create_scale_step)
+        create_layout.addRow("特征点数量:", self.create_feature_num)
+        create_layout.addRow("弱阈值:", self.create_weak_thresh)
+        create_layout.addRow("强阈值:", self.create_strong_thresh)
+        create_layout.addRow("金字塔容差 (T):", self.pyramid_levels_input)
+
         # 阈值自动探测: 免去逐张图手调弱/强阈值
         self.create_weak_ratio = QDoubleSpinBox(); self.create_weak_ratio.setRange(0.1, 0.9)
         self.create_weak_ratio.setValue(0.5); self.create_weak_ratio.setSingleStep(0.05)
@@ -498,52 +1005,130 @@ class TemplateMatchingApp(QMainWindow):
             "挑“候选点约为期望特征点 3 倍且特征点数够”的那组。")
         self.btn_estimate_thresh.clicked.connect(self.estimate_thresholds)
         detect_layout = QHBoxLayout()
+        detect_layout.setSpacing(6)
         detect_layout.addWidget(self.btn_estimate_thresh)
-        detect_layout.addWidget(QLabel("弱/强比例:")); detect_layout.addWidget(self.create_weak_ratio)
+        detect_layout.addWidget(QLabel("弱/强比例:"))
+        detect_layout.addWidget(self.create_weak_ratio)
         detect_layout.addStretch()
         create_layout.addRow(detect_layout)
-        layout.addWidget(create_group); layout.addStretch(); return tab
+        layout.addWidget(create_group)
+
+        # ④ 类别命名与保存
+        class_group = QGroupBox("④ 类别命名")
+        class_layout = QVBoxLayout(class_group)
+        class_layout.setSpacing(6)
+        self.class_id_input = QLineEdit("template_model")
+        self.class_id_input.setPlaceholderText("为模板指定一个类别名称")
+        self.class_id_input.setToolTip("模板文件 (yaml/info.json/preview) 将以该名称命名")
+        class_tip = QLabel("运行训练时选择保存目录, 产物以类别名命名并自动加入模板管理")
+        class_tip.setObjectName("imgInfo")
+        class_tip.setWordWrap(True)
+        class_layout.addWidget(self.class_id_input)
+        class_layout.addWidget(class_tip)
+        layout.addWidget(class_group)
+
+        layout.addStretch()
+        return tab
+
+    # ------------------------------------------------------------------
+    # 左侧面板: 匹配 Tab (步骤化卡片)
+    # ------------------------------------------------------------------
 
     def create_match_tab(self):
-        tab = QWidget(); layout = QVBoxLayout(tab)
-        template_group = QGroupBox("1. 模板管理"); template_layout = QVBoxLayout(template_group)
-        self.template_list_widget = QListWidget(); self.template_list_widget.setFixedHeight(120)
+        tab = QWidget()
+        layout = QVBoxLayout(tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+
+        # ① 模板管理
+        template_group = QGroupBox("① 模板管理")
+        template_layout = QVBoxLayout(template_group)
+        template_layout.setSpacing(6)
+        self.template_list_widget = QListWidget()
+        self.template_list_widget.setFixedHeight(120)
         # 多选模式: 选中项作为类别过滤, 全不选 = 匹配所有已加载类别
         self.template_list_widget.setSelectionMode(QAbstractItemView.SelectionMode.MultiSelection)
-        self.template_list_widget.setToolTip("按住Ctrl多选, 匹配时只匹配选中的类别;\n一个都不选 = 匹配全部已加载类别")
+        self.template_list_widget.setToolTip(
+            "按住Ctrl多选, 匹配时只匹配选中的类别;\n一个都不选 = 匹配全部已加载类别\n"
+            "右键菜单可回填参数 / 应用参数 / 删除等")
         self.template_list_widget.itemSelectionChanged.connect(self.on_template_selection_changed)
+        self.template_list_widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.template_list_widget.customContextMenuRequested.connect(self._show_template_context_menu)
         template_layout.addWidget(QLabel("已加载的模板类别 (选中项=类别过滤, 不选=全部):"))
         template_layout.addWidget(self.template_list_widget)
-        self.template_info_label = QLabel("未选择模板")
+        self.template_info_label = QLabel("未选择模板 (匹配全部类别)")
+        self.template_info_label.setObjectName("imgInfo")
         self.template_info_label.setWordWrap(True)
-        self.template_info_label.setStyleSheet("color: #555;")
         template_layout.addWidget(self.template_info_label)
+
         btn_layout = QHBoxLayout()
-        self.btn_add_template = QPushButton("添加模板文件"); self.btn_add_template.clicked.connect(self.add_template_class)
-        self.btn_load_template_dir = QPushButton("载入模板目录"); self.btn_load_template_dir.clicked.connect(self.load_template_dir)
-        btn_layout.addWidget(self.btn_add_template); btn_layout.addWidget(self.btn_load_template_dir)
+        btn_layout.setSpacing(6)
+        self.btn_add_template = QPushButton("添加模板文件")
+        self.btn_add_template.clicked.connect(self.add_template_class)
+        self.btn_load_template_dir = QPushButton("载入模板目录")
+        self.btn_load_template_dir.clicked.connect(self.load_template_dir)
+        self.btn_clear_templates = QPushButton("清空所有")
+        self.btn_clear_templates.clicked.connect(self.clear_all_templates)
+        btn_layout.addWidget(self.btn_add_template)
+        btn_layout.addWidget(self.btn_load_template_dir)
+        btn_layout.addWidget(self.btn_clear_templates)
+
         btn_layout2 = QHBoxLayout()
-        self.btn_delete_template = QPushButton("删除选中"); self.btn_delete_template.clicked.connect(self.delete_selected_templates)
-        self.btn_move_up = QPushButton("上移"); self.btn_move_up.clicked.connect(lambda: self.move_template(-1))
-        self.btn_move_down = QPushButton("下移"); self.btn_move_down.clicked.connect(lambda: self.move_template(1))
-        self.btn_reuse_params = QPushButton("参数回填"); self.btn_reuse_params.clicked.connect(self.reuse_selected_template_params)
-        self.btn_apply_params = QPushButton("参数应用到选中"); self.btn_apply_params.clicked.connect(self.apply_params_to_selected)
-        self.btn_clear_templates = QPushButton("清空所有"); self.btn_clear_templates.clicked.connect(self.clear_all_templates)
-        btn_layout2.addWidget(self.btn_delete_template); btn_layout2.addWidget(self.btn_move_up)
-        btn_layout2.addWidget(self.btn_move_down); btn_layout2.addWidget(self.btn_reuse_params)
-        btn_layout2.addWidget(self.btn_apply_params); btn_layout2.addWidget(self.btn_clear_templates)
-        template_layout.addLayout(btn_layout); template_layout.addLayout(btn_layout2)
+        btn_layout2.setSpacing(6)
+        self.btn_delete_template = QPushButton("删除选中")
+        self.btn_delete_template.clicked.connect(self.delete_selected_templates)
+        self.btn_move_up = QPushButton("上移")
+        self.btn_move_up.clicked.connect(lambda: self.move_template(-1))
+        self.btn_move_down = QPushButton("下移")
+        self.btn_move_down.clicked.connect(lambda: self.move_template(1))
+        self.btn_reuse_params = QPushButton("参数回填")
+        self.btn_reuse_params.setToolTip("把选中模板的训练参数/训练图铺回训练面板")
+        self.btn_reuse_params.clicked.connect(self.reuse_selected_template_params)
+        self.btn_apply_params = QPushButton("参数应用到选中")
+        self.btn_apply_params.setToolTip("把训练面板当前参数提交给选中模板; 指纹变了会在下次运行时自动重训")
+        self.btn_apply_params.clicked.connect(self.apply_params_to_selected)
+        btn_layout2.addWidget(self.btn_delete_template)
+        btn_layout2.addWidget(self.btn_move_up)
+        btn_layout2.addWidget(self.btn_move_down)
+        btn_layout2.addWidget(self.btn_reuse_params)
+        btn_layout2.addWidget(self.btn_apply_params)
+        template_layout.addLayout(btn_layout)
+        template_layout.addLayout(btn_layout2)
         layout.addWidget(template_group)
-        img_source_group = QGroupBox("2. 图像源"); img_source_layout = QVBoxLayout(img_source_group)
-        self.btn_load_test_img = QPushButton("加载测试图"); self.btn_load_test_img.clicked.connect(lambda: self.load_image('test'))
+
+        # ② 图像源与匹配ROI
+        img_source_group = QGroupBox("② 图像源与匹配ROI")
+        img_source_layout = QVBoxLayout(img_source_group)
+        img_source_layout.setSpacing(6)
+        self.btn_load_test_img = QPushButton("加载测试图…")
+        self.btn_load_test_img.setToolTip("选择要在其中找目标的场景图像 (也可直接拖放到画布)")
+        self.btn_load_test_img.clicked.connect(lambda: self.load_image('test'))
+        self.img_info_test = QLabel("未加载测试图")
+        self.img_info_test.setObjectName("imgInfo")
+        self.img_info_test.setWordWrap(True)
         match_roi_layout = QHBoxLayout()
-        self.btn_create_match_roi = QPushButton("创建匹配ROI"); self.btn_create_match_roi.clicked.connect(self.start_match_roi_drawing)
+        match_roi_layout.setSpacing(6)
+        self.btn_create_match_roi = QToolButton()
+        self.btn_create_match_roi.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.btn_create_match_roi.setProperty("modeBtn", True)
+        self.btn_create_match_roi.setDefaultAction(self.mode_actions['match_roi'])
         self.btn_create_match_roi.setToolTip("在测试图上拖动画框, 匹配时只在该区域内找目标 (对应 MatchParams.masks)")
-        self.btn_clear_match_roi = QPushButton("清除匹配ROI"); self.btn_clear_match_roi.clicked.connect(self.clear_match_roi)
-        match_roi_layout.addWidget(self.btn_create_match_roi); match_roi_layout.addWidget(self.btn_clear_match_roi)
-        img_source_layout.addWidget(self.btn_load_test_img); img_source_layout.addLayout(match_roi_layout)
+        self.btn_clear_match_roi = QPushButton("清除匹配ROI")
+        self.btn_clear_match_roi.clicked.connect(self.clear_match_roi)
+        match_roi_layout.addWidget(self.btn_create_match_roi)
+        match_roi_layout.addWidget(self.btn_clear_match_roi)
+        match_roi_layout.addStretch()
+        img_source_layout.addWidget(self.btn_load_test_img)
+        img_source_layout.addWidget(self.img_info_test)
+        img_source_layout.addLayout(match_roi_layout)
         layout.addWidget(img_source_group)
-        search_group = QGroupBox("3. 搜索与过滤参数"); search_layout = QFormLayout(search_group)
+
+        # ③ 匹配参数
+        search_group = QGroupBox("③ 匹配参数")
+        search_layout = QFormLayout(search_group)
+        search_layout.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+        search_layout.setVerticalSpacing(6)
+        search_layout.setHorizontalSpacing(10)
         self.search_score = QSpinBox(); self.search_score.setRange(0, 100); self.search_score.setValue(80)
         self.search_num_matches = QSpinBox(); self.search_num_matches.setRange(1, 500); self.search_num_matches.setValue(20)
         self.search_num_matches.setToolTip("对应匹配接口的 max_matches, 在 C++ 侧截断结果数量")
@@ -557,20 +1142,149 @@ class TemplateMatchingApp(QMainWindow):
         self.min_fitness_spinbox = QDoubleSpinBox(); self.min_fitness_spinbox.setRange(0.0, 1.0); self.min_fitness_spinbox.setValue(0.0); self.min_fitness_spinbox.setSingleStep(0.05)
         self.min_fitness_spinbox.setToolTip("ICP 内点率(0~1)下限, 低于该值的结果被丢弃;\n0 = 不过滤。仅启用ICP精修时生效")
         self.enable_icp_checkbox.stateChanged.connect(lambda state: self.min_fitness_spinbox.setEnabled(state == Qt.CheckState.Checked.value))
-        search_layout.addRow("最小分数:", self.search_score); search_layout.addRow("最大匹配数量:", self.search_num_matches)
-        search_layout.addRow("重叠度上限:", self.max_overlap_spinbox)
-        search_layout.addRow(self.enable_nms_checkbox); search_layout.addRow("NMS 阈值:", self.nms_threshold_spinbox)
-        search_layout.addRow(self.enable_icp_checkbox); search_layout.addRow("精修内点率下限:", self.min_fitness_spinbox)
         self.polarity_checkbox = QCheckBox("考虑极性 (剔除边缘走向相反的命中)")
         self.polarity_checkbox.setToolTip(
             "内核按 180° 折叠梯度方向，天生区分不了亮底暗物/暗底亮物。\n"
             "开启后在命中后校验模板与场景的边缘走向，剔除极性相反的候选；不需要重训模板。")
-        search_layout.addRow(self.polarity_checkbox)
         self.result_font_size = QDoubleSpinBox(); self.result_font_size.setRange(0.3, 2.0)
         self.result_font_size.setValue(0.5); self.result_font_size.setSingleStep(0.1)
         self.result_font_size.setToolTip("结果图上类别/得分标注的字号 (类似 C# 工具的「显示字号」)")
+
+        search_layout.addRow("最小分数:", self.search_score)
+        search_layout.addRow("最大匹配数量:", self.search_num_matches)
+        search_layout.addRow("重叠度上限:", self.max_overlap_spinbox)
+        search_layout.addRow(self.enable_nms_checkbox)
+        search_layout.addRow("NMS 阈值:", self.nms_threshold_spinbox)
+        search_layout.addRow(self.enable_icp_checkbox)
+        search_layout.addRow("精修内点率下限:", self.min_fitness_spinbox)
+        search_layout.addRow(self.polarity_checkbox)
         search_layout.addRow("结果标注字号:", self.result_font_size)
-        layout.addWidget(search_group); layout.addStretch(); return tab
+        layout.addWidget(search_group)
+
+        layout.addStretch()
+        return tab
+
+    # ------------------------------------------------------------------
+    # 结果表 (画布下方, 高度可拖动)
+    # ------------------------------------------------------------------
+
+    def create_results_table(self):
+        self.results_table = QTableWidget(0, len(self.RESULTS_TABLE_HEADERS))
+        self.results_table.setHorizontalHeaderLabels(self.RESULTS_TABLE_HEADERS)
+        self.results_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.results_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.results_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.results_table.setAlternatingRowColors(True)
+        self.results_table.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.results_table.verticalHeader().setVisible(False)
+        self.results_table.setMinimumHeight(140)
+        self.results_table.doubleClicked.connect(self.copy_row_to_clipboard)
+        # 点击表格行 -> 在预览图上高亮对应目标
+        self.results_table.itemSelectionChanged.connect(self.on_result_row_selected)
+        # 右键菜单: 复制 / 导出 CSV
+        self.results_table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.results_table.customContextMenuRequested.connect(self._show_results_context_menu)
+        hh = self.results_table.horizontalHeader()
+        for col in range(len(self.RESULTS_TABLE_HEADERS)):
+            hh.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        last = len(self.RESULTS_TABLE_HEADERS) - 1
+        hh.setSectionResizeMode(last, QHeaderView.ResizeMode.Stretch)
+
+        group = QGroupBox("匹配结果表 (0)")
+        vbox = QVBoxLayout(group)
+        vbox.setContentsMargins(8, 4, 8, 8)
+        vbox.addWidget(self.results_table)
+        self.results_group = group
+        return group
+
+    # ==================================================================
+    # 绘图模式管理 (统一入口)
+    # ==================================================================
+
+    def set_drawing_mode(self, mode: str):
+        """统一的模式切换入口: 模式条 / 面板按钮 / Esc / 画布完成绘图都走这里。
+
+        - 再次点击当前模式 = 退出 (回到平移);
+        - 带前置校验: 未加载训练图不能画主ROI/排除区/涂抹, 未加载测试图不能画匹配ROI;
+        - 同步模式条 QAction、模式提示条与笔刷直径显隐。
+        """
+        prev = self.image_label.drawing_mode
+        if mode == prev:
+            mode = 'none'  # 再次点击同一模式 = 退出
+        need_train = ('roi', 'exclude_rect', 'exclude_ellipse') + BRUSH_MODES
+        need_roi = ('exclude_rect', 'exclude_ellipse') + BRUSH_MODES
+        if mode in need_train and self.train_image is None:
+            self.update_status("请先加载训练图", "fail")
+            self._sync_mode_actions()
+            return
+        if mode in need_roi and self.roi_rect is None:
+            self.update_status("请先创建主ROI区域, 该操作只在主ROI内有效", "fail")
+            self._sync_mode_actions()
+            return
+        if mode == 'match_roi' and self.test_image is None:
+            self.update_status("请先加载测试图", "fail")
+            self._sync_mode_actions()
+            return
+        self.image_label.set_drawing_mode(mode)
+        if mode in BRUSH_MODES:
+            self.image_label.setFocus()
+        self._sync_mode_actions()
+        self._update_mode_hint(mode)
+        label, _color, hint = MODES[mode]
+        if mode == 'none':
+            if prev != 'none':
+                self.update_status("已退出绘图模式", "success")
+        else:
+            self.update_status(f"{label}: {hint}" + (" | Esc 退出" if mode not in BRUSH_MODES else ""),
+                               "running")
+        self.image_label.update()
+
+    def _sync_mode_actions(self):
+        """让模式条/面板按钮的勾选状态与画布当前模式保持一致。"""
+        mode = self.image_label.drawing_mode
+        for m, act in self.mode_actions.items():
+            act.setChecked(m == mode)
+
+    def _update_mode_hint(self, mode: str):
+        """更新模式条右侧的提示区 + 笔刷直径显隐。"""
+        label, color, hint = MODES[mode]
+        self.mode_chip.setText(label)
+        self.mode_chip.setStyleSheet(f"background-color: {color};")
+        if mode == 'none':
+            self.mode_hint.setText(hint)
+        else:
+            self.mode_hint.setText(f"{hint} | Esc 退出")
+        is_brush = mode in BRUSH_MODES
+        self.brush_size_label.setVisible(is_brush)
+        self.brush_size_spin.setVisible(is_brush)
+
+    def _update_run_button(self):
+        """「运行」按钮随当前 Tab 显示将要执行的动作, 消除隐式语义。"""
+        is_train = self.tabs.currentWidget() == self.train_tab
+        self.run_button.setText("运行训练" if is_train else "运行匹配")
+
+    # ------------------------------------------------------------------
+    # 缩放控制 (工具栏)
+    # ------------------------------------------------------------------
+
+    def image_label_fit(self):
+        if self.image_label.original_pixmap is None:
+            self.update_status("请先加载图像", "fail"); return
+        self.image_label.fit_to_window()
+
+    def image_label_actual_size(self):
+        if self.image_label.original_pixmap is None:
+            self.update_status("请先加载图像", "fail"); return
+        self.image_label.set_zoom(1.0)
+
+    def on_zoom_changed(self):
+        """画布缩放回调: 刷新工具栏缩放百分比。"""
+        if hasattr(self, 'zoom_label'):
+            self.zoom_label.setText(f"{int(round(self.image_label.zoom_factor * 100))}%")
+
+    # ==================================================================
+    # 模板管理 (逻辑与旧版一致)
+    # ==================================================================
 
     def _add_template_path(self, path, train_params=None, roi=None, train_image=None,
                            positive_mask=None, negative_mask=None, exclusion_zones=None):
@@ -646,6 +1360,8 @@ class TemplateMatchingApp(QMainWindow):
             self.current_cv_image = self.train_image.copy()
             if entry['roi']: self.roi_rect = QRect(*entry['roi'])
             self.display_image(self.current_cv_image)
+            h, w = self.train_image.shape[:2]
+            self.img_info_train.setText(f"已回填模板 '{class_id}' 的训练图 | {w} × {h} px")
         if switch_tab:
             self.tabs.setCurrentWidget(self.train_tab)
 
@@ -755,7 +1471,9 @@ class TemplateMatchingApp(QMainWindow):
         self.clear_results_table()
         self.update_status("所有模板已清空", "success")
 
-    # ---------------- 匹配极性（命中后校验，口径同 C# PolarityCheck） ----------------
+    # ==================================================================
+    # 匹配极性（命中后校验，口径同 C# PolarityCheck）— 逻辑与旧版一致
+    # ==================================================================
 
     def template_gradient(self, class_id):
         """按类别的 <name>.jpg 取模板 ROI 梯度场；取不到返回 None（该类别降级为不校验）。"""
@@ -819,7 +1537,9 @@ class TemplateMatchingApp(QMainWindow):
             if agreement >= POLARITY_MIN_AGREEMENT: kept.append(m)
         return kept
 
-    # ---------------- 匹配结果表格 ----------------
+    # ==================================================================
+    # 匹配结果表格 (新增: 右键复制/导出 CSV)
+    # ==================================================================
 
     def clear_results_table(self):
         """清空结果表格, 并撤销预览图上的结果叠加。"""
@@ -830,7 +1550,6 @@ class TemplateMatchingApp(QMainWindow):
         self.match_results = []
         self.match_base_image = None
         self.highlight_index = -1
-        self._fit_table_height()
         self._set_results_group_title(0)
         if self.original_image_for_display is not None:
             self.current_cv_image = self.original_image_for_display.copy()
@@ -879,10 +1598,9 @@ class TemplateMatchingApp(QMainWindow):
                         if float(fit_text) < 0.5: item.setForeground(QColor(200, 0, 0))
                     except ValueError: pass
                 table.setItem(row, col, item)
-            table.setRowHeight(row, 20)
+            table.setRowHeight(row, 22)
         table.blockSignals(False)
         self.highlight_index = -1
-        self._fit_table_height()
         self._set_results_group_title(len(self.match_results))
         # 按类别分组再按得分排序不方便阅读, 这里保持 C++/置信度降序, 与图上标注顺序一致
 
@@ -923,7 +1641,90 @@ class TemplateMatchingApp(QMainWindow):
         QApplication.clipboard().setText(text)
         self.update_status(f"已复制第 {row + 1} 行结果到剪贴板", "success")
 
+    def copy_all_results(self):
+        """把表头+全部行复制成制表符分隔文本, 可直接粘进 Excel。"""
+        table = self.results_table
+        if table.rowCount() == 0:
+            self.update_status("没有可复制的结果", "fail"); return
+        lines = ["\t".join(self.RESULTS_TABLE_HEADERS)]
+        for row in range(table.rowCount()):
+            lines.append("\t".join((table.item(row, col).text() if table.item(row, col) else "")
+                                    for col in range(table.columnCount())))
+        QApplication.clipboard().setText("\n".join(lines))
+        self.update_status(f"已复制全部 {table.rowCount()} 行结果到剪贴板", "success")
 
+    def export_results_csv(self):
+        """结果表导出为 CSV (带 BOM, Excel 直接打开不乱码)。"""
+        table = self.results_table
+        if table.rowCount() == 0:
+            self.update_status("没有可导出的结果", "fail"); return
+        path, _ = QFileDialog.getSaveFileName(self, "导出匹配结果", "match_results.csv", "CSV Files (*.csv)")
+        if not path: return
+        try:
+            with open(path, "w", encoding="utf-8-sig", newline="") as f:
+                writer = csv.writer(f)
+                writer.writerow(self.RESULTS_TABLE_HEADERS)
+                for row in range(table.rowCount()):
+                    writer.writerow([(table.item(row, col).text() if table.item(row, col) else "")
+                                     for col in range(table.columnCount())])
+            self.update_status(f"已导出 {table.rowCount()} 行结果到 {os.path.basename(path)}", "success")
+        except OSError as e:
+            self.update_status(f"导出失败: {e}", "fail")
+
+    def _show_results_context_menu(self, pos):
+        """结果表右键菜单: 复制该行 / 复制全部 / 导出 CSV / 清除结果。"""
+        table = self.results_table
+        if table.rowCount() == 0:
+            return
+        menu = QMenu(self)
+        act_row = menu.addAction("复制该行 (双击同样生效)")
+        act_row.setEnabled(table.currentRow() >= 0)
+        act_row.triggered.connect(lambda: self.copy_row_to_clipboard())
+        act_all = menu.addAction("复制全部结果")
+        act_all.triggered.connect(self.copy_all_results)
+        menu.addSeparator()
+        act_csv = menu.addAction("导出 CSV…")
+        act_csv.triggered.connect(self.export_results_csv)
+        act_clear = menu.addAction("清除结果")
+        act_clear.triggered.connect(self.clear_results_table)
+        menu.exec(table.viewport().mapToGlobal(pos))
+
+    def _show_template_context_menu(self, pos):
+        """模板列表右键菜单: 添加 / 回填参数 / 应用参数 / 移动 / 删除 / 清空。"""
+        menu = QMenu(self)
+        has_sel = bool(self.template_list_widget.selectedItems())
+        count = self.template_list_widget.count()
+        row = self.template_list_widget.currentRow()
+        act_add = menu.addAction("添加模板文件…")
+        act_add.triggered.connect(self.add_template_class)
+        act_dir = menu.addAction("载入模板目录…")
+        act_dir.triggered.connect(self.load_template_dir)
+        menu.addSeparator()
+        act_reuse = menu.addAction("参数回填到训练面板")
+        act_reuse.setEnabled(has_sel)
+        act_reuse.triggered.connect(self.reuse_selected_template_params)
+        act_apply = menu.addAction("把当前参数应用到选中")
+        act_apply.setEnabled(has_sel)
+        act_apply.triggered.connect(self.apply_params_to_selected)
+        menu.addSeparator()
+        act_up = menu.addAction("上移")
+        act_up.setEnabled(row > 0)
+        act_up.triggered.connect(lambda: self.move_template(-1))
+        act_down = menu.addAction("下移")
+        act_down.setEnabled(0 <= row < count - 1)
+        act_down.triggered.connect(lambda: self.move_template(1))
+        menu.addSeparator()
+        act_del = menu.addAction("删除选中")
+        act_del.setEnabled(has_sel)
+        act_del.triggered.connect(self.delete_selected_templates)
+        act_clear = menu.addAction("清空所有")
+        act_clear.setEnabled(count > 0)
+        act_clear.triggered.connect(self.clear_all_templates)
+        menu.exec(self.template_list_widget.viewport().mapToGlobal(pos))
+
+    # ==================================================================
+    # 匹配执行 (逻辑与旧版一致)
+    # ==================================================================
 
     def match_template(self):
         if self.test_image is None: self.update_status("请先加载测试图", "fail"); return
@@ -955,7 +1756,6 @@ class TemplateMatchingApp(QMainWindow):
             )
             if self.polarity_checkbox.isChecked():
                 results = self.filter_by_polarity(results, self.test_image)[:want]
-            #pprint.pprint(results)
             # 先记录原始测试图, 再把结果同时画到预览图并填进下方表格 (数据同源)
             display_img = self.draw_multiclass_results(self.test_image, results,
                                                        self.search_num_matches.value(),
@@ -995,7 +1795,7 @@ class TemplateMatchingApp(QMainWindow):
             # ICP 内点率 (当前匹配接口直接提供, 未精修时为 -1)
             fitness = match.get('fitness', -1.0)
             icp_refined = match.get('icp_refined', False)
-            
+
             # 绘制外框（优先使用精修后的外框，若不存在则跳过）
             if 'refined_box_points' in match:
                 points = np.array(match['refined_box_points'], dtype=np.int32)
@@ -1004,7 +1804,7 @@ class TemplateMatchingApp(QMainWindow):
                 text_pos = tuple(points[np.argmin(points[:, 1])])
             else:
                 continue  # 缺少外框信息，跳过当前匹配
-            
+
             # 构建标签文本：显示类别、得分、角度、ICP内点率和中心坐标 (未精修时内点率显示 --)
             fit_text = f"F:{fitness:.2f}" if icp_refined and fitness >= 0 else "F:--"
             label_text = f"{class_id} | {score:.1f} | A:{angle:.1f} | {fit_text} | ({int(center_x)},{int(center_y)})"
@@ -1013,15 +1813,18 @@ class TemplateMatchingApp(QMainWindow):
             # 中心十字 (与 C# 工具一致: 框指出姿态, 十字指出定位中心)
             cv2.drawMarker(display_img, (int(center_x), int(center_y)), color,
                            cv2.MARKER_CROSS, max(6, int(12 * font_scale * 2)), 2)
-            
+
             # 绘制特征点（红色圆点）
             if 'matched_features' in match:
                 for point in match['matched_features']:
                     cv2.circle(display_img, (int(point[0]), int(point[1])), 2, (0, 0, 255), -1)
-        
+
         return display_img
 
-    
+    # ==================================================================
+    # 训练执行 (逻辑与旧版一致)
+    # ==================================================================
+
     def _parse_pyramid_levels(self, line_edit_widget):
         """解析金字塔容差输入。当前接口中该参数是每层的位移容差 T (像素), 每层至少为 4。"""
         text = line_edit_widget.text()
@@ -1035,223 +1838,6 @@ class TemplateMatchingApp(QMainWindow):
         if any(l < 4 for l in levels):
             raise ValueError("金字塔每层的位移容差 T 不能小于 4 (例如: 4,8)。")
         return levels[:8]   # 与 C# 工具一致: 内核最多 8 层
-
-    def load_image(self, mode):
-        file_path, _ = QFileDialog.getOpenFileName(self, "选择图像文件", "", "Image Files (*.png *.jpg *.jpeg *.bmp)")
-        if not file_path: return
-        image = cv2.imread(file_path, cv2.IMREAD_COLOR)
-        if image is None: self.update_status(f"无法加载图像: {file_path}", "fail"); return
-        self.clear_roi()
-        self.match_roi_rect = None  # 新图加载后旧匹配ROI失效
-        if mode == 'train': self.train_image = image; self.tabs.setCurrentWidget(self.train_tab); self.update_status("训练图加载成功", "success")
-        else: self.test_image = image; self.tabs.setCurrentWidget(self.match_tab); self.update_status("测试图加载成功", "success")
-        self.clear_results_table()   # 换了图, 旧的匹配结果一并作废
-        self.current_cv_image = image.copy(); self.original_image_for_display = image.copy()
-        self.display_image(self.current_cv_image); self.image_label.zoom_factor = 1.0; self.image_label.update_pixmap_display()
-
-    def display_image(self, cv_img):
-        if cv_img is None: self.image_label.setPixmap(QPixmap()); return
-        h, w, ch = cv_img.shape; q_img = QImage(cv_img.data, w, h, 3 * w, QImage.Format.Format_BGR888)
-        self.image_label.setPixmap(QPixmap.fromImage(q_img)); self.image_label.update()
-        
-    def set_main_roi(self, rect: QRect):
-        self.roi_rect = rect
-        self.clear_exclusion_zones() # 清除旧的排除区，因为它们是相对于旧ROI的
-        self.positive_mask = None    # 主ROI变了, 涂抹掩码尺寸失效
-        self.negative_mask = None
-        self.update_status("主ROI区域已选择", "success")
-        self.image_label.update()
-
-    def set_match_roi(self, rect: QRect):
-        self.match_roi_rect = rect
-        self.update_status("匹配ROI已选择, 匹配时只在该区域内找目标", "success")
-        self.image_label.update()
-
-    def start_match_roi_drawing(self):
-        if self.test_image is None: self.update_status("请先加载测试图", "fail"); return
-        self.image_label.set_drawing_mode('match_roi')
-        self.update_status("请在测试图上拖动鼠标绘制匹配ROI", "running")
-
-    def clear_match_roi(self):
-        self.match_roi_rect = None
-        self.update_status("匹配ROI已清除", "success")
-        self.image_label.update()
-
-    def add_exclusion_zone(self, zone_type: str, rect_tuple: Tuple[int, int, int, int]):
-        self.exclusion_zones.append({'type': zone_type, 'rect': list(rect_tuple)})
-        self.update_status(f"已添加一个排除区域. 总数: {len(self.exclusion_zones)}", "success")
-        self.image_label.update()
-
-    def start_roi_drawing(self):
-        if self.train_image is None: self.update_status("请先加载训练图像", "fail"); return
-        self.image_label.set_drawing_mode('roi')
-        self.update_status("请在图像上拖动鼠标绘制主ROI", "running")
-
-    def start_exclusion_drawing(self, mode: str):
-        if self.train_image is None: self.update_status("请先加载训练图像", "fail"); return
-        if self.roi_rect is None: self.update_status("请先创建主ROI区域", "fail"); return
-        self.image_label.set_drawing_mode(mode)
-        self.update_status(f"请在主ROI内绘制排除区域 ({mode.split('_')[1]})", "running")
-
-    def clear_roi(self):
-        self.roi_rect = None
-        self.clear_exclusion_zones()
-        self.positive_mask = None    # ROI没了, 涂抹掩码一并作废
-        self.negative_mask = None
-        if self.original_image_for_display is not None:
-            self.current_cv_image = self.original_image_for_display.copy()
-            self.display_image(self.current_cv_image)
-        self.update_status("主ROI已清除", "success")
-        self.image_label.update()
-        
-    def clear_exclusion_zones(self):
-        self.exclusion_zones.clear()
-        self.update_status("所有排除区域已清除", "success")
-        self.image_label.update()
-
-    # ---------------- 笔刷涂抹 (识别区/排除区) ----------------
-
-    def toggle_brush(self, mode: str):
-        """进入/退出涂抹模式 (两种模式互斥)。再次点击当前模式按钮 = 退出。"""
-        if self.image_label.drawing_mode == mode:
-            # 退出涂抹模式
-            self.image_label.set_drawing_mode('none')
-            self.image_label.brushing = False
-            self.btn_brush_positive.setChecked(False)
-            self.btn_brush_negative.setChecked(False)
-            self.update_status("已退出涂抹模式", "success")
-            self.image_label.update()
-            return
-        if self.train_image is None:
-            self.update_status("请先加载训练图", "fail")
-            self.sender().setChecked(False)
-            return
-        if self.roi_rect is None:
-            self.update_status("请先创建主ROI区域, 涂抹只在主ROI内有效", "fail")
-            self.sender().setChecked(False)
-            return
-        self.image_label.set_drawing_mode(mode)
-        self.btn_brush_positive.setChecked(mode == 'brush_positive')
-        self.btn_brush_negative.setChecked(mode == 'brush_negative')
-        tip = ("正向涂抹: 涂过的区域才参与特征提取, 未涂=屏蔽" if mode == 'brush_positive'
-               else "负向涂抹: 涂过的区域排除特征点, 未涂=参与")
-        self.update_status(f"{tip} | 左键涂抹, 右键擦除, Esc 退出", "running")
-        self.image_label.setFocus()
-        self.image_label.update()
-
-    def paint_brush_stroke(self, p0, p1, erase: bool):
-        """在当前涂抹模式的掩码上落笔 (图像坐标, 线段插值涂圆)。"""
-        if self.roi_rect is None or self.train_image is None: return
-        rx, ry, rw, rh = self.roi_rect.getRect()
-        attr = 'negative_mask' if self.image_label.drawing_mode == 'brush_negative' else 'positive_mask'
-        mask = getattr(self, attr)
-        if mask is None:
-            mask = np.zeros((rh, rw), np.uint8)
-            setattr(self, attr, mask)
-        radius = max(1, self.brush_size_spin.value() // 2)
-        n = max(1, int(np.hypot(p1.x() - p0.x(), p1.y() - p0.y())))
-        value = 0 if erase else 255
-        for i in range(n + 1):
-            t = i / n
-            mx = int(round(p0.x() + (p1.x() - p0.x()) * t)) - rx
-            my = int(round(p0.y() + (p1.y() - p0.y()) * t)) - ry
-            cv2.circle(mask, (mx, my), radius, value, -1)
-
-    def build_mask_overlay(self):
-        """生成全图尺寸的 RGBA 叠加层 (绿=识别区, 红=排除区); 无涂抹时返回 None。"""
-        if self.train_image is None or self.roi_rect is None: return None
-        if self.positive_mask is None and self.negative_mask is None: return None
-        H, W = self.train_image.shape[:2]
-        ov = np.zeros((H, W, 4), np.uint8)
-        x, y, w, h = self.roi_rect.getRect()
-        x, y = max(0, x), max(0, y)
-        w, h = min(w, W - x), min(h, H - y)
-        if self.positive_mask is not None:
-            m = self.positive_mask[:h, :w] > 0
-            ov[y:y+h, x:x+w][m] = (0, 255, 0, 90)
-        if self.negative_mask is not None:
-            m = self.negative_mask[:h, :w] > 0
-            ov[y:y+h, x:x+w][m] = (255, 0, 0, 110)
-        return ov
-
-    def clear_brush_masks(self):
-        self.positive_mask = None
-        self.negative_mask = None
-        if self.image_label.drawing_mode in ('brush_positive', 'brush_negative'):
-            self.toggle_brush(self.image_label.drawing_mode)
-        self.update_status("涂抹掩码已清除", "success")
-        self.image_label.update()
-
-    def run_process(self):
-        if self.tabs.currentWidget() == self.train_tab: self.train_template()
-        else: self.match_template()
-
-    def estimate_thresholds(self):
-        """按当前训练图 + ROI + 涂抹掩码自动探测弱/强阈值, 探测成功则回填到输入框。"""
-        if self.train_image is None: self.update_status("请先加载训练图", "fail"); return
-        if self.roi_rect is None or self.roi_rect.isNull():
-            self.update_status("请先绘制主ROI区域", "fail"); return
-        positive_mask = self.positive_mask
-        negative_mask = self.negative_mask if (self.negative_mask is not None and np.any(self.negative_mask)) else None
-        if positive_mask is not None and not np.any(positive_mask):
-            self.update_status("涂抹的识别区域为空 (全部被擦除), 无法探测阈值", "fail"); return
-
-        self.update_status("正在探测阈值 (每个候选都要真实跑一遍特征提取, 稍等)...", "running")
-        self.start_timer()
-        try:
-            r = self.matcher.estimate_thresholds(
-                self.train_image, self.roi_rect.getRect(),
-                feature_num=self.create_feature_num.value(),
-                positive_mask=positive_mask, negative_mask=negative_mask,
-                exclusion_zones=self.exclusion_zones,
-                scale_end=self.create_scale_end.value(),
-                weak_ratio=self.create_weak_ratio.value())
-        except (ValueError, RuntimeError) as e:
-            self.update_status(f"阈值探测失败: {e}", "fail"); return
-        except Exception as e:
-            traceback.print_exc(); self.update_status(f"发生未知错误: {e}", "fail"); return
-        finally:
-            self.stop_timer()
-
-        applied = bool(r.get('ok')) and int(r.get('features') or 0) > 0
-        if applied:
-            self.create_weak_thresh.setValue(round(float(r['weak_thresh']), 1))
-            self.create_strong_thresh.setValue(round(float(r['strong_thresh']), 1))
-            self.update_status(
-                f"探测完成, 已回填阈值: 弱 {r['weak_thresh']:.1f} / 强 {r['strong_thresh']:.1f}", "success")
-        else:
-            self.update_status("未探测到可用的阈值组合, 请检查 ROI / 涂抹掩码", "fail")
-        self._show_thresholds_dialog(r, applied)
-
-    def _show_thresholds_dialog(self, r, applied: bool):
-        """展示探测结果: 诊断文本 + 带特征点红点的 ROI 预览。"""
-        dlg = QDialog(self); dlg.setWindowTitle("阈值自动探测结果")
-        v = QVBoxLayout(dlg)
-        title = "阈值已回填到上方输入框。" if applied else "未找到可用的阈值组合。"
-        text = QLabel(title + "\n" + str(r.get('note') or ""))
-        text.setWordWrap(True)
-        v.addWidget(text)
-
-        img = r.get('features_image')
-        if img is not None and getattr(img, 'size', 0) > 0 and img.ndim == 3:
-            preview = img
-            if preview.shape[2] == 4: preview = cv2.cvtColor(preview, cv2.COLOR_BGRA2BGR)
-            h, w = preview.shape[:2]
-            scale = min(1.0, 520.0 / max(w, 1))
-            if scale < 1.0:
-                preview = cv2.resize(preview, (max(1, int(w * scale)), max(1, int(h * scale))),
-                                     interpolation=cv2.INTER_AREA)
-            qimg = QImage(preview.data, preview.shape[1], preview.shape[0],
-                          preview.shape[2] * preview.shape[1], QImage.Format.Format_BGR888)
-            lbl = QLabel(); lbl.setPixmap(QPixmap.fromImage(qimg))
-            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-            v.addWidget(lbl)
-
-        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
-        box.button(QDialogButtonBox.StandardButton.Ok).setText("关闭")
-        box.accepted.connect(dlg.accept)
-        v.addWidget(box)
-        dlg.exec()
 
     def collect_train_params(self):
         """训练面板当前值 -> 参数字典 (模板条目独立持有, 改动只影响选中条目)。"""
@@ -1371,29 +1957,270 @@ class TemplateMatchingApp(QMainWindow):
         except Exception as e: traceback.print_exc(); self.update_status(f"发生未知错误: {e}", "fail")
         finally: self.stop_timer()
 
+    def run_process(self):
+        if self.tabs.currentWidget() == self.train_tab: self.train_template()
+        else: self.match_template()
+
+    # ==================================================================
+    # 阈值自动探测 (逻辑与旧版一致)
+    # ==================================================================
+
+    def estimate_thresholds(self):
+        """按当前训练图 + ROI + 涂抹掩码自动探测弱/强阈值, 探测成功则回填到输入框。"""
+        if self.train_image is None: self.update_status("请先加载训练图", "fail"); return
+        if self.roi_rect is None or self.roi_rect.isNull():
+            self.update_status("请先绘制主ROI区域", "fail"); return
+        positive_mask = self.positive_mask
+        negative_mask = self.negative_mask if (self.negative_mask is not None and np.any(self.negative_mask)) else None
+        if positive_mask is not None and not np.any(positive_mask):
+            self.update_status("涂抹的识别区域为空 (全部被擦除), 无法探测阈值", "fail"); return
+
+        self.update_status("正在探测阈值 (每个候选都要真实跑一遍特征提取, 稍等)...", "running")
+        self.start_timer()
+        try:
+            r = self.matcher.estimate_thresholds(
+                self.train_image, self.roi_rect.getRect(),
+                feature_num=self.create_feature_num.value(),
+                positive_mask=positive_mask, negative_mask=negative_mask,
+                exclusion_zones=self.exclusion_zones,
+                scale_end=self.create_scale_end.value(),
+                weak_ratio=self.create_weak_ratio.value())
+        except (ValueError, RuntimeError) as e:
+            self.update_status(f"阈值探测失败: {e}", "fail"); return
+        except Exception as e:
+            traceback.print_exc(); self.update_status(f"发生未知错误: {e}", "fail"); return
+        finally:
+            self.stop_timer()
+
+        applied = bool(r.get('ok')) and int(r.get('features') or 0) > 0
+        if applied:
+            self.create_weak_thresh.setValue(round(float(r['weak_thresh']), 1))
+            self.create_strong_thresh.setValue(round(float(r['strong_thresh']), 1))
+            self.update_status(
+                f"探测完成, 已回填阈值: 弱 {r['weak_thresh']:.1f} / 强 {r['strong_thresh']:.1f}", "success")
+        else:
+            self.update_status("未探测到可用的阈值组合, 请检查 ROI / 涂抹掩码", "fail")
+        self._show_thresholds_dialog(r, applied)
+
+    def _show_thresholds_dialog(self, r, applied: bool):
+        """展示探测结果: 诊断文本 + 带特征点红点的 ROI 预览。"""
+        dlg = QDialog(self); dlg.setWindowTitle("阈值自动探测结果")
+        v = QVBoxLayout(dlg)
+        title = "阈值已回填到上方输入框。" if applied else "未找到可用的阈值组合。"
+        text = QLabel(title + "\n" + str(r.get('note') or ""))
+        text.setWordWrap(True)
+        v.addWidget(text)
+
+        img = r.get('features_image')
+        if img is not None and getattr(img, 'size', 0) > 0 and img.ndim == 3:
+            preview = img
+            if preview.shape[2] == 4: preview = cv2.cvtColor(preview, cv2.COLOR_BGRA2BGR)
+            h, w = preview.shape[:2]
+            scale = min(1.0, 520.0 / max(w, 1))
+            if scale < 1.0:
+                preview = cv2.resize(preview, (max(1, int(w * scale)), max(1, int(h * scale))),
+                                     interpolation=cv2.INTER_AREA)
+            qimg = QImage(preview.data, preview.shape[1], preview.shape[0],
+                          preview.shape[2] * preview.shape[1], QImage.Format.Format_BGR888)
+            lbl = QLabel(); lbl.setPixmap(QPixmap.fromImage(qimg))
+            lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            v.addWidget(lbl)
+
+        box = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok)
+        box.button(QDialogButtonBox.StandardButton.Ok).setText("关闭")
+        box.accepted.connect(dlg.accept)
+        v.addWidget(box)
+        dlg.exec()
+
+    # ==================================================================
+    # 图像加载 / 显示 (新增: 拖放打开 + 中文路径 + 自动适配)
+    # ==================================================================
+
+    def load_image(self, mode):
+        """文件对话框加载图像 (拖放打开走 open_dropped_image -> _load_image_path)。"""
+        file_path, _ = QFileDialog.getOpenFileName(self, "选择图像文件", "", IMAGE_FILE_FILTER)
+        if not file_path: return
+        self._load_image_path(file_path, mode)
+
+    def open_dropped_image(self, file_path):
+        """画布拖放落地: 按当前 Tab 决定作为训练图还是测试图。"""
+        mode = 'train' if self.tabs.currentWidget() == self.train_tab else 'test'
+        self._load_image_path(file_path, mode)
+
+    def _load_image_path(self, file_path, mode):
+        """加载图像并复位 ROI / 匹配ROI / 结果表, 加载后自动适配窗口。
+
+        用 np.fromfile + imdecode 读图, 中文/带空格路径在 Windows 下同样可靠。
+        """
+        try:
+            image = cv2.imdecode(np.fromfile(file_path, dtype=np.uint8), cv2.IMREAD_COLOR)
+        except (OSError, ValueError) as e:
+            image = None
+            logging.getLogger('ui').warning(f"读取图像失败 {file_path}: {e}")
+        if image is None:
+            self.update_status(f"无法加载图像: {os.path.basename(file_path)}", "fail"); return
+        self.clear_roi()
+        self.match_roi_rect = None  # 新图加载后旧匹配ROI失效
+        if mode == 'train':
+            self.train_image = image
+            self.tabs.setCurrentWidget(self.train_tab)
+            self.update_status("训练图加载成功", "success")
+        else:
+            self.test_image = image
+            self.tabs.setCurrentWidget(self.match_tab)
+            self.update_status("测试图加载成功", "success")
+        h, w = image.shape[:2]
+        info = f"{os.path.basename(file_path)}  |  {w} × {h} px"
+        (self.img_info_train if mode == 'train' else self.img_info_test).setText(info)
+        self.clear_results_table()   # 换了图, 旧的匹配结果一并作废
+        self.current_cv_image = image.copy(); self.original_image_for_display = image.copy()
+        self.display_image(self.current_cv_image)
+        QTimer.singleShot(0, self.image_label.fit_to_window)  # 布局稳定后适配窗口
+
+    def display_image(self, cv_img):
+        if cv_img is None: self.image_label.setPixmap(QPixmap()); return
+        h, w, ch = cv_img.shape; q_img = QImage(cv_img.data, w, h, 3 * w, QImage.Format.Format_BGR888)
+        self.image_label.setPixmap(QPixmap.fromImage(q_img)); self.image_label.update()
+
+    # ==================================================================
+    # ROI / 排除区 / 涂抹 (逻辑与旧版一致, 入口统一到 set_drawing_mode)
+    # ==================================================================
+
+    def set_main_roi(self, rect: QRect):
+        self.roi_rect = rect
+        self.clear_exclusion_zones()  # 清除旧的排除区，因为它们是相对于旧ROI的
+        self.positive_mask = None     # 主ROI变了, 涂抹掩码尺寸失效
+        self.negative_mask = None
+        x, y, w, h = rect.getRect()
+        self.update_status(f"主ROI已设置: ({x},{y}) {w}×{h}", "success")
+        self.image_label.update()
+
+    def set_match_roi(self, rect: QRect):
+        self.match_roi_rect = rect
+        self.update_status("匹配ROI已选择, 匹配时只在该区域内找目标", "success")
+        self.image_label.update()
+
+    def start_match_roi_drawing(self):
+        if self.test_image is None: self.update_status("请先加载测试图", "fail"); return
+        self.set_drawing_mode('match_roi')
+
+    def clear_match_roi(self):
+        self.match_roi_rect = None
+        self.update_status("匹配ROI已清除", "success")
+        self.image_label.update()
+
+    def add_exclusion_zone(self, zone_type: str, rect_tuple: Tuple[int, int, int, int]):
+        self.exclusion_zones.append({'type': zone_type, 'rect': list(rect_tuple)})
+        self.update_status(f"已添加一个排除区域. 总数: {len(self.exclusion_zones)}", "success")
+        self.image_label.update()
+
+    def start_roi_drawing(self):
+        if self.train_image is None: self.update_status("请先加载训练图像", "fail"); return
+        self.set_drawing_mode('roi')
+
+    def start_exclusion_drawing(self, mode: str):
+        if self.train_image is None: self.update_status("请先加载训练图像", "fail"); return
+        if self.roi_rect is None: self.update_status("请先创建主ROI区域", "fail"); return
+        self.set_drawing_mode(mode)
+
+    def clear_roi(self):
+        self.roi_rect = None
+        self.exclusion_zones.clear()
+        self.positive_mask = None    # ROI没了, 涂抹掩码一并作废
+        self.negative_mask = None
+        if self.original_image_for_display is not None:
+            self.current_cv_image = self.original_image_for_display.copy()
+            self.display_image(self.current_cv_image)
+        self.update_status("主ROI已清除", "success")
+        self.image_label.update()
+
+    def clear_exclusion_zones(self):
+        self.exclusion_zones.clear()
+        self.update_status("所有排除区域已清除", "success")
+        self.image_label.update()
+
+    # ---------------- 笔刷涂抹 (识别区/排除区) ----------------
+
+    def toggle_brush(self, mode: str):
+        """兼容入口: 切换涂抹模式 (两种模式互斥), 实际逻辑统一在 set_drawing_mode。"""
+        self.set_drawing_mode(mode)
+
+    def paint_brush_stroke(self, p0, p1, erase: bool):
+        """在当前涂抹模式的掩码上落笔 (图像坐标, 线段插值涂圆)。"""
+        if self.roi_rect is None or self.train_image is None: return
+        rx, ry, rw, rh = self.roi_rect.getRect()
+        attr = 'negative_mask' if self.image_label.drawing_mode == 'brush_negative' else 'positive_mask'
+        mask = getattr(self, attr)
+        if mask is None:
+            mask = np.zeros((rh, rw), np.uint8)
+            setattr(self, attr, mask)
+        radius = max(1, self.brush_size_spin.value() // 2)
+        n = max(1, int(np.hypot(p1.x() - p0.x(), p1.y() - p0.y())))
+        value = 0 if erase else 255
+        for i in range(n + 1):
+            t = i / n
+            mx = int(round(p0.x() + (p1.x() - p0.x()) * t)) - rx
+            my = int(round(p0.y() + (p1.y() - p0.y()) * t)) - ry
+            cv2.circle(mask, (mx, my), radius, value, -1)
+
+    def build_mask_overlay(self):
+        """生成全图尺寸的 RGBA 叠加层 (绿=识别区, 红=排除区); 无涂抹时返回 None。"""
+        if self.train_image is None or self.roi_rect is None: return None
+        if self.positive_mask is None and self.negative_mask is None: return None
+        H, W = self.train_image.shape[:2]
+        ov = np.zeros((H, W, 4), np.uint8)
+        x, y, w, h = self.roi_rect.getRect()
+        x, y = max(0, x), max(0, y)
+        w, h = min(w, W - x), min(h, H - y)
+        if self.positive_mask is not None:
+            m = self.positive_mask[:h, :w] > 0
+            ov[y:y+h, x:x+w][m] = (0, 255, 0, 90)
+        if self.negative_mask is not None:
+            m = self.negative_mask[:h, :w] > 0
+            ov[y:y+h, x:x+w][m] = (255, 0, 0, 110)
+        return ov
+
+    def clear_brush_masks(self):
+        self.positive_mask = None
+        self.negative_mask = None
+        if self.image_label.drawing_mode in BRUSH_MODES:
+            self.set_drawing_mode('none')
+        self.update_status("涂抹掩码已清除", "success")
+        self.image_label.update()
+
+    # ==================================================================
+    # 计时 / 状态栏
+    # ==================================================================
+
     def start_timer(self): self.start_time = time.time(); self.timer.start(10)
-    
+
     def stop_timer(self):
         if self.timer.isActive(): self.timer.stop()
-        if self.start_time: self.time_label.setText(f"{(time.time() - self.start_time):.2f}s"); self.start_time = None
+        if self.start_time: self.time_label.setText(f"耗时 {(time.time() - self.start_time):.2f}s"); self.start_time = None
 
     def update_runtime(self):
-        if self.start_time: self.time_label.setText(f"{(time.time() - self.start_time):.2f}s")
-    
+        if self.start_time: self.time_label.setText(f"耗时 {(time.time() - self.start_time):.2f}s")
+
     def update_status(self, message, status_type):
-        self.status_bar.showMessage(message, 5000)
-        style = "color: white; padding: 2px 10px; border-radius: 3px;"
-        if status_type == "success": self.status_indicator.setText("PASS"); self.status_indicator.setStyleSheet(f"background-color: #4CAF50; {style}")
-        elif status_type == "fail": self.status_indicator.setText("FAIL"); self.status_indicator.setStyleSheet(f"background-color: #F44336; {style}")
-        elif status_type == "running": self.status_indicator.setText("RUN"); self.status_indicator.setStyleSheet(f"background-color: #2196F3; {style}")
-        else: self.status_indicator.setText("READY"); self.status_indicator.setStyleSheet("background-color: lightgray; color: black; padding: 2px 10px; border-radius: 3px;")
-    
+        """状态栏: 消息常驻显示 (不再 5 秒消失), 状态灯 PASS/FAIL/RUN/READY。"""
+        self.status_msg.setText(message)
+        style = "color: white; padding: 2px 12px; border-radius: 9px; font-weight: 700;"
+        if status_type == "success":
+            self.status_pill.setText("PASS"); self.status_pill.setStyleSheet(f"background-color: #2E9E5B; {style}")
+        elif status_type == "fail":
+            self.status_pill.setText("FAIL"); self.status_pill.setStyleSheet(f"background-color: #D64545; {style}")
+        elif status_type == "running":
+            self.status_pill.setText("RUN"); self.status_pill.setStyleSheet(f"background-color: #1F6FD0; {style}")
+        else:
+            self.status_pill.setText("READY"); self.status_pill.setStyleSheet(f"background-color: #7A8794; {style}")
+
     def update_status_bar_pos(self, x, y):
         if x is not None and self.current_cv_image is not None and 0 <= y < self.current_cv_image.shape[0] and 0 <= x < self.current_cv_image.shape[1]:
             val = self.current_cv_image[y, x]
             val_str = f"({val[0]:3d},{val[1]:3d},{val[2]:3d})" if len(self.current_cv_image.shape) > 2 else f"{val:3d}"
             self.pos_label.setText(f"X:{x:04d} Y:{y:04d} | VAL:{val_str}")
         else: self.pos_label.setText("X:---- Y:---- | VAL:---")
+
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
