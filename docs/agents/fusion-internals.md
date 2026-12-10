@@ -12,6 +12,16 @@
   `Spreadnx1` → `ResponseLinearizeTxT`（linear memory，直接写全局缓冲）。
 - 最粗层一条 PM 一次跑完前缀+后缀；细层前缀先全图跑，后缀按候选 tile 补跑。
 
+## 阈值来源（weak / strong 职责分离）
+
+- 后缀首节点 `MagPhaseQuant1x1Node_16S_8U` 的 `mag_thresh_l2` 来自
+  `Detector::res_map_mag_thresh`，即构造时的 `weak_thresh`（场景侧阈值）。
+- `strong_thresh` 只在训练侧 `ColorGradientPyramid::extractTemplate` 选特征点时使用，
+  不参与场景响应图。
+- 两处必须保持这个分工：若把场景阈值接成 `strong_thresh`，`weak_thresh` 就会退化成
+  训练侧的死参数，低对比度场景下调 weak 完全无效（历史回归，见
+  `python/tests/test_threshold_semantics.py`）。
+
 ## tile 语义（一切等价性论证的基础）
 
 - tile 起点恒为 `tileRows(32)`/`tileCols(256)` 的倍数，区域过滤只删 tile 不挪起点 →

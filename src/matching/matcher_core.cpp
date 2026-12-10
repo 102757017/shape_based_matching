@@ -91,9 +91,39 @@ void validate_pyramid_levels(const std::vector<int>& levels) {
             "金字塔层级参数必须是一个列表, 且每层的位移容差 T 为不小于 4 的整数 (例如 [4, 8])。");
 }
 
+// 检测器是按这一套参数构造的; 后续加载的类别若换了 weak/strong/金字塔/特征数,
+// 必须在装新类别之前同步重建, 否则场景阈值与模板不匹配(典型症状: 改了 weak 重训后匹配恒为 0)。
+bool same_detector_params(const sbm::TrainParams& a, const sbm::TrainParams& b) {
+    return a.feature_num == b.feature_num && a.pyramid_levels == b.pyramid_levels &&
+           a.weak_thresh == b.weak_thresh && a.strong_thresh == b.strong_thresh &&
+           a.angle_start == b.angle_start && a.angle_extent == b.angle_extent &&
+           a.angle_step == b.angle_step && a.scale_start == b.scale_start &&
+           a.scale_end == b.scale_end && a.scale_step == b.scale_step;
+}
+
 }  // namespace
 
 namespace sbm {
+
+cv::Mat mask_for_roi(const cv::Mat& mask, const cv::Rect& roi, const cv::Size& image_size) {
+    if (mask.empty()) return {};
+    cv::Mat m = mask;
+    if (m.channels() == 3) cv::cvtColor(m, m, cv::COLOR_BGR2GRAY);
+    if (m.depth() != CV_8U) {
+        cv::Mat conv;
+        m.convertTo(conv, CV_8U, 255.0, 0.0);
+        m = conv;
+    }
+    if (m.size() == roi.size()) return m;
+    cv::Mat patch(roi.size(), CV_8UC1, cv::Scalar(255));
+    cv::Rect inter = roi & cv::Rect(0, 0, image_size.width, image_size.height);
+    if (inter.width <= 0 || inter.height <= 0) return patch;
+    cv::Rect in_mask = inter & cv::Rect(0, 0, m.cols, m.rows);
+    if (in_mask.width > 0 && in_mask.height > 0)
+        m(in_mask).copyTo(patch(cv::Rect(in_mask.x - roi.x, in_mask.y - roi.y,
+                                         in_mask.width, in_mask.height)));
+    return patch;
+}
 
 // ============================ MatcherCore ============================
 
@@ -103,6 +133,7 @@ void MatcherCore::clear() {
     detector_params_ = TrainParams();
     class_order_.clear();
     class_meta_.clear();
+    class_paths_.clear();
 }
 
 // ---------------- train ----------------
@@ -159,31 +190,17 @@ TrainResult MatcherCore::train(const cv::Mat& train_image, const std::vector<int
     // ---------- 4. 组合训练掩码: 正向(识别区) - 负向(排除区) - 矩形/椭圆排除区 ----------
     cv::Mat padded_mask = cv::Mat::zeros(padded_h, padded_w, CV_8UC1);
     bool have_positive = false;
-    if (!positive_mask.empty()) {
-        cv::Mat pm = positive_mask;
-        if (pm.channels() == 3) cv::cvtColor(pm, pm, cv::COLOR_BGR2GRAY);
-        if (pm.rows != h || pm.cols != w)
-            throw std::invalid_argument(
-                "positive_mask 尺寸 (" + std::to_string(pm.rows) + ", " + std::to_string(pm.cols) +
-                ") 与 ROI 尺寸 (" + std::to_string(h) + ", " + std::to_string(w) + ") 不一致。");
-        if (cv::countNonZero(pm) > 0) {   // 全 0 = 未使用 -> 默认整个 ROI 参与
-            have_positive = true;
-            pm.copyTo(padded_mask(cv::Rect(padding, padding, w, h)));
-        }
+    cv::Mat pm = mask_for_roi(positive_mask, roi_rect, train_image.size());
+    if (!pm.empty() && cv::countNonZero(pm) > 0) {   // 全 0 = 未使用 -> 默认整个 ROI 参与
+        have_positive = true;
+        pm.copyTo(padded_mask(cv::Rect(padding, padding, w, h)));
     }
     if (!have_positive)
         cv::rectangle(padded_mask, cv::Rect(padding, padding, w, h), cv::Scalar(255), -1);
 
-    if (!negative_mask.empty()) {
-        cv::Mat nm = negative_mask;
-        if (nm.channels() == 3) cv::cvtColor(nm, nm, cv::COLOR_BGR2GRAY);
-        if (nm.rows != h || nm.cols != w)
-            throw std::invalid_argument(
-                "negative_mask 尺寸 (" + std::to_string(nm.rows) + ", " + std::to_string(nm.cols) +
-                ") 与 ROI 尺寸 (" + std::to_string(h) + ", " + std::to_string(w) + ") 不一致。");
-        if (cv::countNonZero(nm) > 0)
-            padded_mask(cv::Rect(padding, padding, w, h)).setTo(0, nm);
-    }
+    cv::Mat nm = mask_for_roi(negative_mask, roi_rect, train_image.size());
+    if (!nm.empty() && cv::countNonZero(nm) > 0)
+        padded_mask(cv::Rect(padding, padding, w, h)).setTo(0, nm);
 
     for (const ExclusionZone& zone : exclusion_zones) {
         int px = zone.x + padding, py = zone.y + padding;
@@ -418,14 +435,32 @@ LoadedClass MatcherCore::add_template_class(const std::string& path_str,
 
     validate_pyramid_levels(final_params.pyramid_levels);
 
-    // ---------- 4. 初始化检测器 (仅首次) ----------
-    // 与旧实现一致: detector_params_ 只记录"首次初始化检测器"时的参数快照,
-    // 后续加载类别时若 info.json 缺项, 回退到这份快照而不是上一个类别的参数。
+    // ---------- 4. 检测器参数同步 ----------
+    // 首次加载按 info.json 初始化; 后续类别若换了 weak/strong/金字塔/特征数,
+    // 先重建检测器并把已加载类别按各自 yaml 重新装回, 再装当前这个类别。
+    // 这样消费端只需 AddTemplateClass，不必在外部 Clear + 全量重载。
     if (!detector_ready_) {
         detector_ = line2Dup::Detector(final_params.feature_num, final_params.pyramid_levels,
                                        final_params.weak_thresh, final_params.strong_thresh);
         detector_ready_ = true;
         detector_params_ = final_params;
+    } else if (!reloading_ && !same_detector_params(detector_params_, final_params)) {
+        std::map<std::string, std::string> saved = class_paths_;
+        reloading_ = true;
+        clear();
+        detector_ = line2Dup::Detector(final_params.feature_num, final_params.pyramid_levels,
+                                       final_params.weak_thresh, final_params.strong_thresh);
+        detector_ready_ = true;
+        detector_params_ = final_params;
+        for (const auto& kv : saved) {
+            if (kv.first == class_id) continue;   // 当前类别按新参数正常走后面的流程
+            try {
+                add_template_class(kv.second, TrainParamsOverride{});
+            } catch (const std::exception&) {
+                // 单个旧类别重装失败不拦当前类别：调用方仍可从 loaded_class_count 发现少了一个
+            }
+        }
+        reloading_ = false;
     }
 
     // ---------- 5. 读 YAML (整文件进内存, MEMORY 模式解析, 中文目录无碍) ----------
@@ -464,6 +499,7 @@ LoadedClass MatcherCore::add_template_class(const std::string& path_str,
     if (std::find(class_order_.begin(), class_order_.end(), class_id) == class_order_.end())
         class_order_.push_back(class_id);
     class_meta_[class_id] = std::move(meta);
+    class_paths_[class_id] = path_str;
 
     return LoadedClass{class_id, final_params};
 }
@@ -541,10 +577,17 @@ std::vector<MatchResult> MatcherCore::match(
     params.nms = use_nms;
     params.nms_overlap = static_cast<float>(nms_threshold);
     params.use_refine = use_refine;
-    params.min_fitness = use_refine ? static_cast<float>(min_fitness) : 0.f;
+    //阈值取值约定收在内核：0/1/超范围都表示"不过滤"，只有 (0,1) 才启用重叠过滤；
+    //内点率只在精修时生效并夹到 0~1。消费端按原值透传即可。
+    float fitness = use_refine ? static_cast<float>(min_fitness) : 0.f;
+    if (!(fitness > 0.f)) fitness = 0.f;
+    if (fitness > 1.f) fitness = 1.f;
+    float overlap = static_cast<float>(max_overlap);
+    if (!(overlap > 0.f && overlap < 1.f)) overlap = 1.f;
+    params.min_fitness = fitness;
     params.max_matches = max_matches;
-    params.max_overlap = static_cast<float>(max_overlap);
-    params.fill_overlap = fill_overlap;
+    params.max_overlap = overlap;
+    params.fill_overlap = fill_overlap || overlap < 1.f;
     if (!mask_to_use.empty()) params.masks = mask_to_use;
 
     // 核心检测: 类别过滤 + 重叠度过滤 + NMS + ICP 精修一次完成

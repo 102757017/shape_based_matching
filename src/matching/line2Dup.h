@@ -360,7 +360,7 @@ namespace line2Dup
                                              // 0 = 只要相交就抑制, 1 = 几乎不抑制
 
         // ---------- 其它 ----------
-        cv::Mat masks;                       // 场景 mask, 只在该区域内匹配; 空 = 整幅图
+        cv::Mat masks;                       // 场景 mask, 只保留"匹配框中心在非零区内"的结果; 空 = 整幅图
         bool fill_overlap = true;            // 是否计算 overlap(关闭可省一点点时间)
     };
 
@@ -380,9 +380,11 @@ namespace line2Dup
          *                      实际取不到这么多时会退化成"有多少用多少"(<=4 个点则放弃该模板)
          * \param T             金字塔每层的"位移容差"(像素)。T 越大越能容忍形变/噪声, 但定位越粗;
          *                      每层至少 4, 一般给 {4, 8}; 层数 = T.size()
-         * \param weak_thresh   场景图(min_det_contrast)的最小梯度幅值, 低于它的像素不参与匹配。
-         *                      调高可以抗噪声, 调低可以在低对比度图上找到目标
-         * \param strong_thresh 训练图(min_train_contrast)的最小梯度幅值, 只有大于它的点才会被选为模板特征点
+         * \param weak_thresh   场景侧阈值(min_det_contrast): 场景梯度响应图只保留幅值超过它的边,
+         *                      低于它的像素不参与匹配。调高可以抗噪声, 调低可以在低对比度图上找到目标。
+         *                      它只影响匹配, 不参与训练选点。
+         * \param strong_thresh 训练侧阈值(min_train_contrast): 只有梯度幅值超过它的点才会被选为模板特征点。
+         *                      它只影响训练, 不参与场景响应图。
          */
         Detector(int num_features, std::vector<int> T, float weak_thresh = 30.0f, float strong_thresh = 60.0f);
 
@@ -398,7 +400,7 @@ namespace line2Dup
          * \brief 简化版, 等价于只设了 min_confidence 和 class_ids 的 MatchParams(不做 NMS、不精修)
          * \param threshold 置信度下限(0~100), 与 MatchParams::min_confidence 同义
          * \param class_ids 只匹配这些类别, 空 = 全部
-         * \param masks     场景 mask, 只在该区域内匹配
+         * \param masks     场景 mask(CV_8UC1/8UC3, 尺寸与 source 相同), 只保留匹配框中心在非零区内的结果
          */
         std::vector<Match> match(cv::Mat sources, float threshold,
             const std::vector<std::string>& class_ids = std::vector<std::string>(),
@@ -467,8 +469,9 @@ namespace line2Dup
         bool enable_roi_response_map = true;
         // fusion ProcessManager 的滚动缓冲区, 跨 match() 调用复用避免重复分配
         std::vector<std::vector<char>> fusion_buffers;
-        // 响应图构建的梯度幅值阈值(来自构造时的 strong_thresh)
-        float res_map_mag_thresh = 60.0f;
+        // 场景响应图构建的梯度幅值阈值 = 场景侧弱阈值(来自 ColorGradient::weak_threshold)。
+        // weak 只在匹配侧生效, strong 只在训练侧选点生效, 两者职责不重叠。
+        float res_map_mag_thresh = 30.0f;
 
         // 添加 clear_classes 方法(同时清掉训练 mask 缓存)
         void clear_classes() { class_templates.clear(); class_masks.clear(); }

@@ -9,6 +9,11 @@ import numpy as np
 import cv2
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # 项目根目录
+_PY_BIND = os.path.join(ROOT, "build", "bindings", "python")
+if os.path.isdir(_PY_BIND):
+    sys.path.insert(0, _PY_BIND)
+    if hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(_PY_BIND)
 sys.path.insert(0, os.path.join(ROOT, "build", "Release"))
 import shape_based_matching_py as sb
 
@@ -58,6 +63,9 @@ def main():
     print("templates:", det.numTemplates())
 
     # ---- 匹配 ----
+    # 下面要用 computeIoU(..., use_refine=True) 和 refine(): 简化版 match 默认不算
+    # dx_/dy_, 先显式打开(等价于 match(image, MatchParams{use_refine=true}))。
+    det.set_produce_dxy = True
     matches = det.match(pad16(scene), 80)
     print("matches:", len(matches))
     if not matches:

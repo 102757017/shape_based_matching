@@ -28,8 +28,9 @@ public:
     /// :param train_image: 训练图 (灰度或 BGR)
     /// :param roi: [x, y, w, h]
     /// :param class_id: 类别名 (已由 Python 门面做过乱码修复与非法字符过滤)
-    /// :param train_params: dict, 含 feature_num / pyramid_levels / weak_thresh /
-    ///                      strong_thresh / angle_start / angle_extent / angle_step /
+    /// :param train_params: dict, 含 feature_num / pyramid_levels /
+    ///                      weak_thresh(场景侧, 只影响匹配) / strong_thresh(训练侧, 只影响选点) /
+    ///                      angle_start / angle_extent / angle_step /
     ///                      scale_start / scale_end / scale_step
     /// :param save_dir: 模板保存目录 (UTF-8, 可以是中文路径)
     /// :param exclusion_zones: list[dict] 或 None,

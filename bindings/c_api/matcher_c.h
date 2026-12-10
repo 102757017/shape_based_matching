@@ -41,8 +41,8 @@ typedef struct sbm_train_params_t {
     int feature_num;
     int pyramid_level_count;
     int pyramid_levels[SBM_MAX_PYRAMID_LEVELS];
-    double weak_thresh;
-    double strong_thresh;
+    double weak_thresh;          /* 场景侧阈值: 场景响应图保留多弱的边; 只影响匹配, 不参与训练选点 */
+    double strong_thresh;        /* 训练侧阈值: 训练图上多大的梯度才能成为模板特征点; 只影响训练 */
     double angle_start;
     double angle_extent;
     double angle_step;
@@ -77,7 +77,7 @@ typedef struct sbm_threshold_search_params_t {
     int pyramid_level_count;                    /* <=0 -> [4, 8] (只影响自检) */
     int pyramid_levels[SBM_MAX_PYRAMID_LEVELS];
     double scale_end;                           /* <=0 -> 1.0   (与训练参数一致, 只影响 padding) */
-    double weak_ratio;                          /* <=0 -> 0.5   (弱阈值 = weak_ratio * 强阈值) */
+    double weak_ratio;                          /* <=0 -> 0.5   (弱阈值 = weak_ratio * 强阈值, 弱阈值只作用于场景侧) */
     double strong_min;                          /* <=0 -> 4.0   (强阈值搜索下界) */
     double strong_max;                          /* <=0 -> 255.0 (强阈值搜索上界) */
     int run_self_check;                         /* 0=默认(开) / 1=强制开 / -1=强制关 */
@@ -89,8 +89,8 @@ typedef struct sbm_threshold_search_params_t {
  * note 与 features_image 都指向库内部缓冲, 在下一次调用或 sbm_destroy() 前有效,
  * 调用方不要 free(如需长期持有请自行拷贝)。 */
 typedef struct sbm_threshold_estimate_t {
-    double weak_thresh;
-    double strong_thresh;
+    double weak_thresh;             /* 建议弱阈值: 场景侧, 只影响匹配 */
+    double strong_thresh;           /* 建议强阈值: 训练侧, 只影响特征点提取 */
     int ok;
     /* ---- 诊断信息, 便于人工复核 ---- */
     int mask_pixels;            /* 参与训练的有效像素数 */
@@ -148,8 +148,8 @@ SBM_API int   sbm_train(void* handle,
                         const char* save_dir,        /* UTF-8, 中文可用 */
                         const sbm_exclusion_zone_t* zones,   /* 可为 NULL */
                         int zone_count,
-                        const sbm_image_t* positive_mask,    /* 可为 NULL */
-                        const sbm_image_t* negative_mask,    /* 可为 NULL */
+                        const sbm_image_t* positive_mask,    /* 可为 NULL；整图或 ROI 尺寸，内核按 roi 裁剪 */
+                        const sbm_image_t* negative_mask,    /* 可为 NULL；同上 */
                         sbm_train_result_t* out);
 
 /* ============================ 加载 ============================ */

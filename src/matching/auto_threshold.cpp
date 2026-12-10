@@ -2,8 +2,8 @@
 // 训练阈值(弱/强)自动探测
 //
 // 背景: line2D 的 weak_thresh / strong_thresh 是"贴着图走"的参数 ——
-//   强阈值 = 训练图上梯度够强才能当模板特征点,
-//   弱阈值 = 场景图上多弱的边可以参与匹配,
+//   强阈值 = 训练图上梯度够强才能当模板特征点(只作用于训练侧, 不参与场景响应图),
+//   弱阈值 = 场景图上多弱的边可以参与匹配(只作用于匹配侧, 不参与训练选点),
 // 不同图片对比度差一个量级, 手调非常痛苦。这里直接按训练图自身的梯度分布搜索。
 //
 // 做法(全部复用训练时的口径, 绝不另起炉灶):
@@ -175,31 +175,17 @@ ThresholdEstimate estimate_train_thresholds(
     // ---------- 2. 组合掩码(正向 / 负向 / 排除区), 与 train() 第 4 步一致 ----------
     cv::Mat padded_mask = cv::Mat::zeros(padded_h, padded_w, CV_8UC1);
     bool have_positive = false;
-    if (!positive_mask.empty()) {
-        cv::Mat pm = positive_mask.clone();
-        if (pm.channels() == 3) cv::cvtColor(pm, pm, cv::COLOR_BGR2GRAY);
-        if (pm.rows != h || pm.cols != w)
-            throw std::invalid_argument(
-                "positive_mask 尺寸 (" + std::to_string(pm.rows) + ", " + std::to_string(pm.cols) +
-                ") 与 ROI 尺寸 (" + std::to_string(h) + ", " + std::to_string(w) + ") 不一致。");
-        if (cv::countNonZero(pm) > 0) {
-            have_positive = true;
-            pm.copyTo(padded_mask(cv::Rect(padding, padding, w, h)));
-        }
+    cv::Mat pm = mask_for_roi(positive_mask, roi_rect, train_image.size());
+    if (!pm.empty() && cv::countNonZero(pm) > 0) {
+        have_positive = true;
+        pm.copyTo(padded_mask(cv::Rect(padding, padding, w, h)));
     }
     if (!have_positive)
         cv::rectangle(padded_mask, cv::Rect(padding, padding, w, h), cv::Scalar(255), -1);
 
-    if (!negative_mask.empty()) {
-        cv::Mat nm = negative_mask.clone();
-        if (nm.channels() == 3) cv::cvtColor(nm, nm, cv::COLOR_BGR2GRAY);
-        if (nm.rows != h || nm.cols != w)
-            throw std::invalid_argument(
-                "negative_mask 尺寸 (" + std::to_string(nm.rows) + ", " + std::to_string(nm.cols) +
-                ") 与 ROI 尺寸 (" + std::to_string(h) + ", " + std::to_string(w) + ") 不一致。");
-        if (cv::countNonZero(nm) > 0)
-            padded_mask(cv::Rect(padding, padding, w, h)).setTo(0, nm);
-    }
+    cv::Mat nm = mask_for_roi(negative_mask, roi_rect, train_image.size());
+    if (!nm.empty() && cv::countNonZero(nm) > 0)
+        padded_mask(cv::Rect(padding, padding, w, h)).setTo(0, nm);
     for (const ExclusionZone& zone : exclusion_zones) {
         int px = zone.x + padding, py = zone.y + padding;
         if (zone.type == "exclude_rect") {

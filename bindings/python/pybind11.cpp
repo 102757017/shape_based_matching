@@ -82,6 +82,7 @@ PYBIND11_MODULE(shape_based_matching_py, m) {
 
     py::class_<line2Dup::Detector>(m, "Detector")
         .def(py::init<>())
+        // min_det_contrast = 场景侧弱阈值(只影响匹配); min_train_contrast = 训练侧强阈值(只影响选点)
         .def(py::init<int, std::vector<int>, float, float>(),
             py::arg("num_features"), py::arg("spread_and_pyr"),
             py::arg("min_det_contrast") = 30, py::arg("min_train_contrast") = 60)
@@ -111,6 +112,8 @@ PYBIND11_MODULE(shape_based_matching_py, m) {
         .def("classIds", &line2Dup::Detector::classIds)
         .def_readwrite("dx_", &line2Dup::Detector::dx_)
         .def_readwrite("dy_", &line2Dup::Detector::dy_)
+        // 简化版 match(image, threshold) 默认不算 dx_/dy_; 需要 refine/computeIoU 时先置 True
+        .def_readwrite("set_produce_dxy", &line2Dup::Detector::set_produce_dxy)
         .def("refine", &line2Dup::Detector::refine, py::arg("match"))
         .def("getTemplateMask", &line2Dup::Detector::getTemplateMask,
             py::arg("class_id"), py::arg("template_id"),

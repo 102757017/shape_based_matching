@@ -33,6 +33,7 @@ _project_root = Path(__file__).resolve().parent.parent
 # DLL (opencv_world4130.dll) 同目录的规范位置, 必须排在最前, 避免误加载根目录
 # 那份没有 DLL 陪伴的陈旧 .pyd。
 _search_order = [
+    _project_root / "build" / "bindings" / "python",
     _project_root / "out" / "build" / "x64-Release" / "bindings" / "python",
     _project_root / "out" / "build" / "x64-Debug" / "bindings" / "python",
     _project_root / "out" / "build" / "x64-Release",
@@ -49,6 +50,7 @@ if _existing:
 # 没有依赖 DLL 陪伴的"孤儿 .pyd"目录, 这里也保证 opencv_world4130.dll 可解析。
 if hasattr(os, "add_dll_directory"):
     for _d in (
+        _project_root / "build" / "bindings" / "python",
         _project_root / "out" / "build" / "x64-Release" / "bindings" / "python",
         _project_root / "out" / "build" / "x64-Release" / "opencv_runtime",
         _project_root / "out" / "build" / "x64-Release",
@@ -168,7 +170,8 @@ class Matcher:
 
         原理: 拿训练图自身的梯度分布做搜索 —— 沿"梯度幅值的分位数"撒候选强阈值,
         每个候选都真实跑一遍特征提取, 挑"候选点富余度约 3 倍且特征点数够"的那组。
-        弱阈值默认取强阈值的一半(弱阈值是给场景图用的, 见下面 weak_ratio)。
+        弱阈值默认取强阈值的一半(弱阈值作用于场景侧响应图, 强阈值只决定训练选点的门槛,
+        见下面 weak_ratio)。
 
         :param train_image: 训练图 (灰度或 BGR ndarray)
         :param roi_rect_tuple: ROI (x, y, w, h)

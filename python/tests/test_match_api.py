@@ -13,6 +13,11 @@ import numpy as np
 import cv2
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))   # 项目根目录
+_PY_BIND = os.path.join(ROOT, "build", "bindings", "python")
+if os.path.isdir(_PY_BIND):
+    sys.path.insert(0, _PY_BIND)
+    if hasattr(os, "add_dll_directory"):
+        os.add_dll_directory(_PY_BIND)
 sys.path.insert(0, os.path.join(ROOT, "build", "Release"))
 import shape_based_matching_py as sb
 

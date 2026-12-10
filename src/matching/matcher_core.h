@@ -134,6 +134,10 @@ struct MatchResult {
     std::vector<std::pair<double, double>> grasp_points;
 };
 
+// 把"整图尺寸"或"ROI 尺寸"的掩码统一裁成 ROI 尺寸；两者都不是时取交集，
+// 交集外按"不屏蔽"填 255。消费端不必再自己裁掩码。
+cv::Mat mask_for_roi(const cv::Mat& mask, const cv::Rect& roi, const cv::Size& image_size);
+
 // ---------------- 加载结果 ----------------
 struct LoadedClass {
     std::string class_id;
@@ -192,6 +196,10 @@ private:
     TrainParams detector_params_;                 // 最近一次初始化检测器所用的合并参数
     std::vector<std::string> class_order_;        // 保持加载顺序
     std::map<std::string, ClassMeta> class_meta_;
+    // 每个类别的 yaml 路径：参数变化时重建检测器后据此把已加载类别重新装回，
+    // 调用方只需 AddTemplateClass 新类别，不必自己在外部 Clear + 全量重载。
+    std::map<std::string, std::string> class_paths_;
+    bool reloading_ = false;                      // 防止重建时递归触发再次重建
 };
 
 }  // namespace sbm

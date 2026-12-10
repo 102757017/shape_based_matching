@@ -294,17 +294,31 @@ void ColorGradientPyramid::quantizedOrientations(const Mat &src, Mat &magnitude,
     }
     const Mat &gray = *gray_ptr;
 
-    Mat smoothed;
+    Mat smoothed7, smoothed5;
     static const int KERNEL_SIZE = 7;
     // For some reason cvSmooth/cv::GaussianBlur, cvSobel/cv::Sobel have different defaults for border handling...
-    GaussianBlur(gray, smoothed, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+    GaussianBlur(gray, smoothed7, Size(KERNEL_SIZE, KERNEL_SIZE), 0, 0, BORDER_REPLICATE);
+    // 匹配侧 fusion 链用的是 5x5 整数高斯(两次 1x5, 4bit 系数)。训练侧若只用 7x7 平滑,
+    // 同一张图在"训练标签"和"场景标签"上会有 1~8% 的高频像素方向不一致; 自匹配不是 100,
+    // 高频纹理(草地/unsharp)掉到 86~92。这里做一次"分工":
+    //   - magnitude 仍来自 7x7 (候选点/NMS 更稳, 合成件自匹配保持 100);
+    //   - 弱阈值门控 + 方向标签改用 5x5, 与场景端 fusion 的 5x5 Sobel 同尺度。
+    // 这样选出来的特征在场景端能复现标签, 同时不改变"强边缘优先"的选点策略。
+    GaussianBlur(gray, smoothed5, Size(5, 5), 0, 0, BORDER_REPLICATE);
 
     Mat sobel_dx, sobel_dy, sobel_ag;
-    Sobel(smoothed, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
-    Sobel(smoothed, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
+    Sobel(smoothed7, sobel_dx, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
+    Sobel(smoothed7, sobel_dy, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
     magnitude = sobel_dx.mul(sobel_dx) + sobel_dy.mul(sobel_dy);
     phase(sobel_dx, sobel_dy, sobel_ag, true);
-    hysteresisGradient(magnitude, angle, sobel_ag, threshold * threshold);
+
+    Mat sobel_dx5, sobel_dy5, sobel_ag5;
+    Sobel(smoothed5, sobel_dx5, CV_32F, 1, 0, 3, 1.0, 0.0, BORDER_REPLICATE);
+    Sobel(smoothed5, sobel_dy5, CV_32F, 0, 1, 3, 1.0, 0.0, BORDER_REPLICATE);
+    Mat magnitude5 = sobel_dx5.mul(sobel_dx5) + sobel_dy5.mul(sobel_dy5);
+    phase(sobel_dx5, sobel_dy5, sobel_ag5, true);
+
+    hysteresisGradient(magnitude5, angle, sobel_ag5, threshold * threshold);
     angle_ori = sobel_ag;
 
     if(!has_pydown){
@@ -978,6 +992,7 @@ Detector::Detector()
     pyramid_levels = 2;
     T_at_level.push_back(4);
     T_at_level.push_back(8);
+    res_map_mag_thresh = modality->weak_threshold;
 }
 
 Detector::Detector(std::vector<int> T)
@@ -985,14 +1000,16 @@ Detector::Detector(std::vector<int> T)
     this->modality = makePtr<ColorGradient>();
     pyramid_levels = static_cast<int>(T.size());
     T_at_level = T;
+    res_map_mag_thresh = modality->weak_threshold;
 }
 
-Detector::Detector(int num_features, std::vector<int> T, float weak_thresh, float strong_threash)
+Detector::Detector(int num_features, std::vector<int> T, float weak_thresh, float strong_thresh)
 {
-    this->modality = makePtr<ColorGradient>(weak_thresh, num_features, strong_threash);
+    this->modality = makePtr<ColorGradient>(weak_thresh, num_features, strong_thresh);
     pyramid_levels = static_cast<int>(T.size());
     T_at_level = T;
-    res_map_mag_thresh = strong_threash;
+    // 两侧阈值职责分离: weak 只决定场景响应图保留多弱的边, strong 只决定训练选点。
+    res_map_mag_thresh = weak_thresh;
 }
 
 static int gcd(int a, int b){
@@ -1266,13 +1283,26 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
 #endif
     std::vector<Match> matches;
 
+    // 场景 mask 的尺寸/类型校验(过滤在结果收集完成后统一做)
+    Mat mask_l0;
+    if (!mask.empty())
+    {
+        if (mask.channels() == 3)
+            cvtColor(mask, mask_l0, COLOR_BGR2GRAY);
+        else
+            mask_l0 = mask;
+        if (mask_l0.type() != CV_8UC1)
+            CV_Error(cv::Error::StsBadArg, "mask must be 8UC1 or 8UC3");
+        if (mask_l0.size() != source.size())
+            CV_Error(cv::Error::StsBadArg,
+                     "mask size must match source image size");
+    }
+
     // --------- fusion version of response map creation
 
     // results we want
     LinearMemoryPyramid lm_pyramid(pyramid_levels, std::vector<LinearMemories>(1, LinearMemories(8)));
     std::vector<Size> sizes;
-
-    assert(mask.empty() && "mask not support yet");
 
     // no need to crop now, we deal with it internally
     const int lcm_Ts = least_mul_of_Ts(T_at_level);
@@ -1283,6 +1313,8 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
     const int tileCols = 256;
     const int num_threads_ = fusion_thread_num();
 
+    // 场景侧梯度阈值 = weak_thresh(见 Detector 构造函数); strong_thresh 只用于训练选点,
+    // 不要拿它当场景阈值, 否则低对比度场景下调弱阈值将完全无效。
     const int32_t mag_thresh_l2 = int32_t(res_map_mag_thresh*res_map_mag_thresh);
     const int levels = pyramid_levels;
 
@@ -1589,6 +1621,31 @@ std::vector<Match> Detector::match(Mat source, float threshold, const std::vecto
             matchClass(lm_pyramid, sizes, threshold, matches, works[i].class_id,
                        *works[i].template_pyramids, &works[i].candidates);
 
+    // 场景 mask: 只保留"匹配框中心落在 mask 非零区内"的结果。
+    // 用中心而不是左上角: 模板 crop 的原点可能比 ROI 左上角偏 1~2px(特征包围盒),
+    // 用左上角落点会把"mask 正好框住目标"的合法结果误杀(实测 x=ROI.x-2)。
+    // 语义与 MatcherCore::match 的注释一致: 限制搜索区域, 不做模板形状裁剪。
+    // 之前这里是 assert(mask.empty()) (且本项目 Release 未定义 NDEBUG, 会直接崩),
+    // 但 Python/C API 早已公开 masks 参数; 这里补上基本实现。
+    if (!mask_l0.empty())
+    {
+        std::vector<Match> kept;
+        kept.reserve(matches.size());
+        for (size_t i = 0; i < matches.size(); ++i)
+        {
+            const Match& m = matches[i];
+            int w = 0, h = 0;
+            const std::vector<Template>& tp = getTemplates(m.class_id, m.template_id);
+            if (!tp.empty()) { w = tp[0].width; h = tp[0].height; }
+            const int cx = m.x + w / 2;
+            const int cy = m.y + h / 2;
+            if (cx >= 0 && cy >= 0 && cx < mask_l0.cols && cy < mask_l0.rows &&
+                mask_l0.ptr<uchar>(cy)[cx] != 0)
+                kept.push_back(m);
+        }
+        matches.swap(kept);
+    }
+
     // Sort matches by similarity, and prune any duplicates introduced by pyramid refinement
     std::sort(matches.begin(), matches.end());
     std::vector<Match>::iterator new_end = std::unique(matches.begin(), matches.end());
@@ -1664,6 +1721,28 @@ namespace
         }
         return keep;
     }
+
+    // NMS 关闭时只去掉"同一个目标的重复命中"(同类别且框重叠 >0.9),
+    // 不去抑制真正不同的物体。否则 max_matches 会被同一目标的重复框占满,
+    // 表现为"报了 2 个命中但画面上只有 1 个目标", 另一个模板的目标进不了前 N。
+    std::vector<Match> dedupSameTarget(const std::vector<Match>& ms)
+    {
+        std::vector<Match> keep;
+        keep.reserve(ms.size());
+        for (size_t i = 0; i < ms.size(); ++i)
+        {
+            cv::Rect ri(ms[i].x, ms[i].y, ms[i].width, ms[i].height);
+            bool duplicate = false;
+            for (size_t j = 0; j < keep.size(); ++j)
+            {
+                if (keep[j].class_id != ms[i].class_id) continue;
+                cv::Rect rj(keep[j].x, keep[j].y, keep[j].width, keep[j].height);
+                if (overlapOf(ri, rj) > 0.9f) { duplicate = true; break; }
+            }
+            if (!duplicate) keep.push_back(ms[i]);
+        }
+        return keep;
+    }
 }
 
 std::vector<Match> Detector::match(Mat source, const MatchParams& params)
@@ -1703,9 +1782,11 @@ std::vector<Match> Detector::match(Mat source, const MatchParams& params)
         ms.swap(kept);
     }
 
-    // 5. 非极大值抑制
+    // 5. 非极大值抑制；关闭 NMS 时仍去掉同目标的重复命中
     if (params.nms)
         ms = nmsMatches(ms, params.nms_overlap);
+    else
+        ms = dedupSameTarget(ms);
 
     // 6. 最大数量
     if (params.max_matches > 0 && static_cast<int>(ms.size()) > params.max_matches)
@@ -2188,6 +2269,13 @@ OverlapResult Detector::computeIoU(const Match &match, const Mat &gt_mask,
     Mat affine = Mat::eye(2, 3, CV_32F);
     if (use_refine)
     {
+        // 简化版 match(image, threshold) 默认不产出 dx_/dy_。此时退回纯平移 IoU,
+        // 而不是抛异常: computeIoU 是度量函数, 调用方未必知道要提前打开 produce_dxy。
+        if (dx_.empty() || dy_.empty())
+            use_refine = false;
+    }
+    if (use_refine)
+    {
         RegistrationResult reg = refine(match);  // 依赖 match() 填充的 dx_/dy_
         CV_Assert(reg.transformation.size() >= 3);
         Mat T = Mat::eye(3, 3, CV_32F);
@@ -2252,6 +2340,11 @@ void Detector::read(const FileNode &fn)
     fn["T"] >> T_at_level;
 
     modality = makePtr<ColorGradient>();
+    // write() 把 ColorGradient 的 weak/strong 写在 detector 根节点同一层,
+    // 这里对称读回; 否则读档后场景阈值会悄悄回落到默认 30, 与文件里记录的参数不一致。
+    if (!fn["type"].empty())
+        modality->read(fn);
+    res_map_mag_thresh = modality->weak_threshold;
 }
 
 void Detector::write(FileStorage &fs) const
@@ -2374,7 +2467,9 @@ RegistrationResult Detector::refine(const Match& match) {
     // 参考 test.cpp, 这两个类型通常在全局命名空间
     if (this->dx_.empty() || this->dy_.empty()) {
         // 抛出 OpenCV 的 StsBadArg 异常
-        CV_Error(cv::Error::StsBadArg, "Gradient maps (dx_, dy_) are empty. Call match() first.");
+        CV_Error(cv::Error::StsBadArg,
+                 "Gradient maps (dx_, dy_) are empty. Set produce_dxy=true before the simple "
+                 "match(image, threshold) call (or use match(image, MatchParams{use_refine=true})).");
     }
     // 优化: 场景边缘点云 + KD-tree 缓存。
     // 原实现每个 match 精修都重建一次: 全图 Canny + 逐边缘点亚像素 facet 模型 + KD-tree,

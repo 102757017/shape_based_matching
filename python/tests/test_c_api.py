@@ -17,9 +17,21 @@ import cv2
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))                     # 项目根目录
-sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "python"))
+sys.path.insert(0, os.path.join(ROOT, "build", "bindings", "python"))
 
-DLL_PATH = os.path.join(ROOT, "build", "Release", "shape_based_matching_c.dll")
+# DLL 走 CMake 的规范输出目录; 兼容旧构建树 build/Release
+_DLL_CANDIDATES = [
+    os.path.join(ROOT, "build", "bindings", "c_api", "shape_based_matching_c.dll"),
+    os.path.join(ROOT, "build", "Release", "shape_based_matching_c.dll"),
+]
+DLL_PATH = next((p for p in _DLL_CANDIDATES if os.path.isfile(p)), _DLL_CANDIDATES[0])
+if hasattr(os, "add_dll_directory"):
+    for _d in (os.path.join(ROOT, "build", "bindings", "python"),
+               os.path.join(ROOT, "build", "bindings", "c_api"),
+               os.path.join(ROOT, "build", "Release")):
+        if os.path.isdir(_d):
+            os.add_dll_directory(_d)
 
 SBM_MAX_PYRAMID_LEVELS = 8
 

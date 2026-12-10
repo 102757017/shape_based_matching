@@ -26,7 +26,7 @@ import cv2
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(os.path.dirname(HERE))
-sys.path.insert(0, ROOT)
+sys.path.insert(0, os.path.join(ROOT, "python"))
 from matcher import Matcher
 
 SAVE_DIR = os.path.join(HERE, "输出_尺度回归")

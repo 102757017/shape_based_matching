@@ -15,9 +15,9 @@ import shutil
 import numpy as np
 import cv2
 
-HERE = os.path.dirname(os.path.abspath(__file__))            # py_tests/
+HERE = os.path.dirname(os.path.abspath(__file__))            # python/tests/
 ROOT = os.path.dirname(os.path.dirname(HERE))                                  # 项目根目录
-sys.path.insert(0, ROOT)          # 让根目录的 matcher.py 可导入
+sys.path.insert(0, os.path.join(ROOT, "python"))          # matcher.py 在 python/ 下
 from matcher import Matcher, safe_file_name
 
 
