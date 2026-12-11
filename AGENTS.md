@@ -32,6 +32,10 @@
 方法见 `docs/agents/consumer.md`。**触发：涉及 C API 改动、DLL 部署、C# 报加载 / 入口点
 错误，或"接口是不是被改了"的怀疑时查阅。**
 
+## ShapeMatchingCpp 兼容模块
+
+`src/ShapeMatchingCpp/` 是整套并入的第二套形状匹配实现，开关 `USE_SHAPE_MATCHING_CPP` 默认 ON，产物 `shape_match.dll` 与 C# 消费端使用的 DLL 并存。**触发：涉及该模块的构建、bench（`scripts/bench_shape_matching_cpp.bat`）、Python 门面（`python/sm_matcher.py` / `sm_ui.py`）或 `sbm_*` 符号冲突时查阅** `docs/adr/0001-vendor-shape-matching-cpp.md` 与 `GLOSSARY.md`。
+
 ## 报告与文档指针
 
 - `OPTIMIZATION_REPORT.md`（根目录，本文件即指针）→ `docs/OPTIMIZATION_REPORT.md`：性能优化结论、加速比、已修复缺陷根因、bench_json 与 `SBM_*` 环境变量用法。**触发：性能 / 回归 / 缺陷根因相关时查阅。**

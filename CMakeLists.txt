@@ -20,6 +20,7 @@ cmake_minimum_required(VERSION 3.15)
 project(shape_based_matching)
 
 OPTION(USE_PYBIND "Enable pybind" ON)
+OPTION(USE_SHAPE_MATCHING_CPP "Enable vendored ShapeMatchingCpp algorithms" ON)
 
 # SIMD 指令集级别: NONE(默认 SSE2 基线) / SSE2 / SSE4.2 / AVX / AVX2 / AVX512F
 # 本机 i5-8250U 支持 AVX2, 默认选 AVX2 以获得 MIPP + 编译器向量化的最大收益。
@@ -301,6 +302,9 @@ endfunction()
 add_subdirectory(src/cuda_icp)        # 产出 cuda_icp
 add_subdirectory(src/matching)        # 产出 shape_based_matching_core（依赖 cuda_icp）
 add_subdirectory(src/ellipse)         # 接入两路椭圆检测 + aamed 适配层
+if(USE_SHAPE_MATCHING_CPP)
+    add_subdirectory(src/ShapeMatchingCpp)  # vendored: 连续梯度形状匹配（独立 C ABI）
+endif()
 add_subdirectory(bindings/c_api)      # C ABI（依赖 core + 椭圆检测）
 add_subdirectory(bindings/python)     # pybind（依赖 core + 椭圆检测 + cuda_icp）
 add_subdirectory(apps/matching)       # 模板匹配 demo / 测试

@@ -1,0 +1,170 @@
+// ============================================================================
+// ShapeMatcher.h - 基于梯度方向的形状匹配 (Shape-Based Matching)
+//
+// 复现海康 VisionMaster "高精度匹配"/"快速匹配" 的核心算法链:
+//   [创建模版] 图像金字塔 -> 平滑+Sobel梯度 -> 非极大值抑制边缘点(最小对比度
+//              门限 + 最短边缘段过滤) -> 保留各层梯度方向单位向量特征
+//   [搜索匹配] 金字塔由粗到细: 顶层穷尽平移 x 角度 x 缩放扫描, 贪心评分 +
+//              早期终止; 各层只精化上层候选(局部窗口), 最后回到原图层
+//   [亚像素精化] 抛物线拟合 x/y/角度/缩放 得到亚像素位姿
+//   [结果]     得分/位置/角度/缩放, 支持 NMS 多目标输出
+//
+// 理论依据: C. Steger, "Occlusion, Clutter, and Illumination Invariant
+//   Object Recognition", DAGM 2002 (Halcon shape-based matching 同族算法,
+//   亦为 VM 高精度匹配所公开描述的梯度方向相似度匹配原理)
+// ============================================================================
+#pragma once
+#include "Image.h"
+#include "ImgProc.h"
+#include <memory>
+#include <string>
+#include <vector>
+
+namespace sm {
+
+// ---------------- 参数 ----------------
+struct MatcherParams {
+    // ----- 金字塔 -----
+    int    numLevels      = 0;      // 0 = 自动 (层内 ROI 最小边 >= 12)
+
+    // ----- 位姿搜索空间 -----
+    double angleStart     = -180.0; // 起始角 (度)
+    double angleExtent    = 360.0;  // 角度范围 (度)
+    double angleStepDeg   = 0.0;    // 第 0 层角度步长 (度); 0 = 自动
+                                    //   自动: 由顶层模型半径确定, 精度模式*1.0 / 快速模式*1.6
+    bool   useScale       = true;   // 是否启用缩放搜索
+    double scaleMin       = 0.90;
+    double scaleMax       = 1.10;
+    double scaleStep      = 0.0;    // 第 0 层缩放步长; 0 = 自动 (1.5/模型半径, 遂层加倍)
+
+    // ----- 特征提取 -----
+    double minContrast    = 0.0;   // 最小对比度(模版侧特征点筛选, 梯度幅值门限)
+                                    //   0 = 自动: 由模版梯度幅值分布自动计算 (VM 自动参数)
+    double searchMinContrast = 0.0; // 搜索侧梯度清零阈值; 0 = 自动(1.5)
+                                    //   弱光/离焦图像梯度天然偏弱, 搜索侧阈值应远低于模版侧
+    int    minEdgeLen     = 10;     // 最短边缘段长度(像素); <=0 = 自动
+    int    maxPointsL0    = 2200;   // 第 0 层最大模型点数 (各层按 2.2^l 递减)
+
+    // ----- 匹配行为 -----
+    double minScore       = 0.0;    // 最小分数 (0~1); 0 = 自动: 由模版区分度分析确定
+    bool   robustCheck    = true;   // 建模时做退化自匹配鲁棒性自检 (离焦+暗光退化自匹配,
+                                    //   自动校准建议 minScore; 增加建模耗时约 40ms)
+    int    maxMatches     = 1;      // 最大匹配数
+    double maxOverlap     = 0.25;   // 最大重叠率: 中心距 < maxOverlap*模型直径 且 角度差<15° 抑制
+    int    maxCandidates  = 40;     // 金字塔逐层跟踪的候选数上限 (顶层判别力有限, 需容纳多个峰)
+    bool   precise        = true;   // true=高精度匹配模式, false=快速匹配模式
+    int    threads        = 0;      // 并行线程数, 0 = 自动
+
+    bool   verbose        = false;
+};
+
+// ---------------- 匹配结果 ----------------
+struct MatchResult {
+    double x = 0, y = 0;        // 模版 ROI 中心在搜索图中的亚像素位置 (旋转/缩放后)
+    double ox = 0, oy = 0;      // 旋转中心(模版特征质心)在搜索图中的位置
+    double angleDeg = 0;        // 旋转角 [-180,180), 图像坐标系 y 向下, 正值=屏幕顺时针
+    double scale    = 1.0;      // 缩放系数 (模版 -> 图像)
+    double score    = 0;        // 相似度得分 [0,1]
+    double ncc      = -2;       // 回投 NCC 验证值 (调用 verifyNCC 后填写)
+};
+
+// ---------------- 模版自动参数报告 (VM 风格: 由模版图自动计算合适参数) ----------------
+struct AutoParamReport {
+    Rect  roi;                    // 自动提取的模版 ROI
+    int   levels = 0;             // 金字塔层数
+    int   topW = 0, topH = 0;     // 顶层尺寸
+    double diameter = 0;          // 模型直径 (px)
+    double angleStep0 = 0;        // 第 0 层角度步长 (度)
+    double angleStepTop = 0;      // 顶层角度步长 (度)
+    double scaleStep0 = 0;        // 第 0 层缩放步长
+    double minContrast = 0;       // 最小对比度
+    int    minEdgeLen = 0;        // 最短边缘段
+    int    maxPointsL0 = 0;       // 特征点上限
+    int    pointsL0 = 0;          // 实际特征点数 (L0)
+    bool   minContrastAuto = false;
+    bool   minEdgeLenAuto = false;
+    // 区分度分析: 在模版图上采样随机错位位姿的得分分布 -> 建议最小分数
+    double noiseMean = 0, noiseStd = 0;
+    double suggestMinScore = 0;
+    // 鲁棒性自检: 把模版图合成 3 档退化场景 (离焦模糊 sigma=1.2/2.2/3.2 + 暗光
+    // 亮度x0.75/0.5/0.35), 用最终参数各跑一次自匹配, 取真值位置上的最低得分。
+    // 直接度量"模板是否过拟合到模板图独有的高光/锐边"——退化后仍能认出自己才算数。
+    double robustScore = -1;          // -1 = 未计算
+    bool   minScoreAdjusted = false;  // suggestMinScore 是否因鲁棒性不足而下调
+};
+
+// ---------------- 预处理搜索缓冲 (多模板共享) ----------------
+// 搜索图金字塔 + 各层梯度场只需按图构建一次, 可被多个模板的 findPrepared() 复用
+// (多模板/多实例场景下避免每模板重复构建金字塔与梯度场)。
+struct PreparedSearch {
+    std::vector<Image32f> pyr;      // 金字塔 (pyr[0] = 原图浮点)
+    std::vector<GradField> fields;  // 各层梯度场 (l>=1 已加零边界)
+    std::vector<int> padOf;         // 各层 pad 宽度 (l=0 为 0)
+    int L = 0;                      // 实际层数
+};
+
+// 构建共享搜索缓冲。maxR0 = 参与模板的最大半径 (直径/2), 决定各层 pad;
+// searchThr = 搜索侧梯度清零阈值; dysm = 搜索侧屏蔽区域 (可空)。
+void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
+                   const Image8* dysm, PreparedSearch& out);
+
+// ---------------- 匹配器 ----------------
+class ShapeMatcher {
+public:
+    ShapeMatcher();
+    ~ShapeMatcher();
+
+    // 创建模版。roi 为空时自动提取 (Otsu + 最大暗色连通域 + 8px 边距)
+    bool createModel(const Image8& templ, const Rect& roi, const MatcherParams& p,
+                     std::string* err = nullptr);
+
+    // 带模版掩膜的创建: templMask 与 templ 同尺寸, 0=排除(不参与特征提取与NCC),
+    // 非 0=保留。对应 VM 的"模版显示区域/屏蔽区域"与 shape_based_matching 的
+    // addTemplate(img, class_id, mask) 的模型侧 mask。
+    bool createModel(const Image8& templ, const Rect& roi, const Image8& templMask,
+                     const MatcherParams& p, std::string* err = nullptr);
+
+    // 在搜索图中查找目标 (findParams 非空时覆盖 minScore/maxMatches/maxOverlap 等;
+    // dysm 非空时为搜索侧屏蔽区域: 同搜索图尺寸, 0=屏蔽, 非 0=可搜索)
+    std::vector<MatchResult> find(const Image8& search, const MatcherParams* findParams = nullptr,
+                                  const Image8* dysm = nullptr) const;
+
+    // 在共享 PreparedSearch 上查找 (要求 ps->L >= 模板层数)。多模板场景:
+    // MultiMatcher 用 prepareSearch() 构建一次, 各模板共享, 省去重复金字塔/梯度场。
+    std::vector<MatchResult> findPrepared(const PreparedSearch& ps,
+                                          const MatcherParams* findParams = nullptr) const;
+
+    // 回投 NCC 验证: 将模版 ROI 按位姿反变换回搜索图, 计算归一化互相关 [-1,1]
+    double verifyNCC(const Image8& search, const MatchResult& m) const;
+
+    // ----- 信息访问 -----
+    const AutoParamReport& autoReport() const;  // 模版自动参数报告
+
+    // 调试: 在指定金字塔层以指定位姿计算完整得分 (不早停), 用于诊断候选链
+    //   level >=0: 该层得分 (位姿自动映射到该层); level=-1: 逐层打增并返回 L0 得分
+    double debugScore(const Image8& search, double x, double y, double angleDeg, double scale,
+                      int level, bool verbose) const;
+    const Rect& modelRoi() const;          // 模版 ROI (原图坐标系)
+    double rotationOriginX() const;        // 旋转中心 (模版 ROI 内坐标)
+    double rotationOriginY() const;
+    int    numLevels() const;
+    double angleStep0() const;             // 第 0 层角度步长 (度)
+    double modelDiameter() const;          // 模型直径 (像素, 用于 NMS)
+    const Image8& templateImage() const;   // 模版原图副本
+    std::vector<std::pair<float, float>> levelPoints(int level) const;  // 调试: 某层特征点(ROI坐标)
+
+    // sbm 兼容层用: 第 0 层模型点 (ROI 坐标 + 模板坐标系单位梯度方向)
+    void modelPoints0(std::vector<float>& px, std::vector<float>& py,
+                      std::vector<float>& dx, std::vector<float>& dy) const;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+
+    // 核心匹配流程 (金字塔/梯度场由调用方提供), find/findPrepared 共用
+    std::vector<MatchResult> findCore(const std::vector<GradField>& fields,
+                                      const std::vector<int>& padOf,
+                                      const MatcherParams& P) const;
+};
+
+}  // namespace sm

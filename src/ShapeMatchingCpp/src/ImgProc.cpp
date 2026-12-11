@@ -1,0 +1,586 @@
+// ============================================================================
+// ImgProc.cpp - 手写图像处理原语实现
+// ============================================================================
+// MSVC 的 <cmath> 默认不定义 M_PI; 必须在包含任何 CRT 头之前打开该宏。
+#ifndef _USE_MATH_DEFINES
+#define _USE_MATH_DEFINES
+#endif
+#include "sm/ImgProc.h"
+#include <algorithm>
+#include <cmath>
+#include <chrono>
+#include <cstring>
+#include <thread>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define IP_X86 1
+#endif
+
+namespace sm {
+
+// ---------------- 基本转换 ----------------
+Image32f toFloat(const Image8& im) {
+    Image32f out(im.w, im.h);
+    for (size_t i = 0; i < im.data.size(); ++i) out.data[i] = (float)im.data[i];
+    return out;
+}
+void toFloatInto(const Image8& im, Image32f& out) {
+    out.w = im.w; out.h = im.h;
+    out.data.resize(im.data.size());
+    for (size_t i = 0; i < im.data.size(); ++i) out.data[i] = (float)im.data[i];
+}
+
+Image8 toGray8(const Image32f& im) {
+    Image8 out(im.w, im.h);
+    for (size_t i = 0; i < im.data.size(); ++i) {
+        float v = im.data[i];
+        v = v < 0.f ? 0.f : (v > 255.f ? 255.f : v);
+        out.data[i] = (uint8_t)(v + 0.5f);
+    }
+    return out;
+}
+
+// ---------------- 滤波 ----------------
+void gaussBlur(const Image32f& src, Image32f& dst, float sigma) {
+    const int w = src.w, h = src.h;
+    // sigma=1 时使用 5-tap 二项式核 [1,4,6,4,1]/16 (方差=4×0.25=1, 精确 σ=1,
+    // 与金字塔平滑一致且更快); 其它 sigma 用高斯核
+    std::vector<float> k;
+    int r = 0;
+    if (std::fabs(sigma - 1.0f) < 1e-3f) {
+        static const float b5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
+        k.assign(b5, b5 + 5);
+        r = 2;
+    } else {
+        r = std::max(1, (int)std::ceil(3.0f * sigma));
+        k.resize(2 * r + 1);
+        double s2 = 2.0 * sigma * sigma, sum = 0;
+        for (int i = -r; i <= r; ++i) {
+            double v = std::exp(-(double)(i * i) / s2);
+            k[i + r] = (float)v; sum += v;
+        }
+        for (auto& v : k) v = (float)(v / sum);
+    }
+
+    dst.w = w; dst.h = h;
+    dst.data.assign((size_t)w * h, 0.f);
+    // 水平方向
+    Image32f tmp(w, h);
+    for (int y = 0; y < h; ++y) {
+        const float* row = &src.data[(size_t)y * w];
+        float* trow = &tmp.data[(size_t)y * w];
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.f;
+            for (int i = -r; i <= r; ++i) {
+                int xx = std::min(w - 1, std::max(0, x + i));
+                acc += k[i + r] * row[xx];
+            }
+            trow[x] = acc;
+        }
+    }
+    // 垂直方向
+    for (int y = 0; y < h; ++y) {
+        float* drow = &dst.data[(size_t)y * w];
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.f;
+            for (int i = -r; i <= r; ++i) {
+                int yy = std::min(h - 1, std::max(0, y + i));
+                acc += k[i + r] * tmp.data[(size_t)yy * w + x];
+            }
+            drow[x] = acc;
+        }
+    }
+}
+
+void pyramidDown(const Image32f& src, Image32f& dst) {
+    const int w = src.w, h = src.h;
+    // 5-tap 二项式核 [1,4,6,4,1]/16 (与 OpenCV pyrDown 一致)
+    static const float k5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
+    const int w2 = (w + 1) / 2, h2 = (h + 1) / 2;
+    // 中间缓冲按线程复用 (同尺寸连续调用避免每帧堆分配)
+    static thread_local Image32f tmpReuse;
+    if (tmpReuse.w != w || tmpReuse.h != h) tmpReuse = Image32f(w, h);
+    Image32f& tmp = tmpReuse;
+    for (int y = 0; y < h; ++y) {
+        const float* row = &src.data[(size_t)y * w];
+        float* trow = &tmp.data[(size_t)y * w];
+        for (int x = 0; x < w; ++x) {
+            float acc = 0.f;
+            for (int i = -2; i <= 2; ++i) {
+                int xx = std::min(w - 1, std::max(0, x + i));
+                acc += k5[i + 2] * row[xx];
+            }
+            trow[x] = acc;
+        }
+    }
+    dst.w = w2; dst.h = h2;
+    dst.data.assign((size_t)w2 * h2, 0.f);
+    for (int y = 0; y < h2; ++y) {
+        int sy = std::min(h - 1, 2 * y);
+        const float* srow = &tmp.data[(size_t)sy * w];
+        float* drow = &dst.data[(size_t)y * w2];
+        for (int x = 0; x < w2; ++x) {
+            int sx = std::min(w - 1, 2 * x);
+            drow[x] = srow[sx];
+        }
+    }
+}
+
+void buildPyramid(const Image8& base, std::vector<Image32f>& pyr, int levels) {
+    // 复用已有层级缓冲 (调用方跨帧传入同一 vector 时避免反复堆分配/缺页)
+    if ((int)pyr.size() < levels) pyr.resize(levels);
+    toFloatInto(base, pyr[0]);
+    for (int l = 1; l < levels; ++l)
+        pyramidDown(pyr[l - 1], pyr[l]);
+}
+
+// ---------------- 梯度 ----------------
+void sobel3x3(const Image32f& img, Image32f& dx, Image32f& dy) {
+    const int w = img.w, h = img.h;
+    dx = Image32f(w, h);
+    dy = Image32f(w, h);
+    for (int y = 0; y < h; ++y) {
+        const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
+        const float* r0 = &img.data[(size_t)y0 * w];
+        const float* r1 = &img.data[(size_t)y * w];
+        const float* r2 = &img.data[(size_t)y1 * w];
+        float* dxr = &dx.data[(size_t)y * w];
+        float* dyr = &dy.data[(size_t)y * w];
+        for (int x = 0; x < w; ++x) {
+            const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
+            // Sobel X: [-1 0 1; -2 0 2; -1 0 1] / 4  ->  dI/dx (像素级)
+            float gx = (r0[x1] + 2.f * r1[x1] + r2[x1] - r0[x0] - 2.f * r1[x0] - r2[x0]) * 0.25f;
+            // Sobel Y: [ -1 -2 -1; 0 0 0; +1 +2 +1 ] / 4 -> dI/dy (y 向下, 行号增大方向)
+            float gy = (r2[x0] + 2.f * r2[x] + r2[x1] - r0[x0] - 2.f * r0[x] - r0[x1]) * 0.25f;
+            dxr[x] = gx;
+            dyr[x] = gy;
+        }
+    }
+}
+
+void smoothedGradients(const Image32f& img, Image32f& gx, Image32f& gy) {
+    Image32f sm;
+    gaussBlur(img, sm, 1.0f);
+    sobel3x3(sm, gx, gy);
+}
+
+// ---------------- AVX2 梯度场内核 (运行时检测, 与标量结果数值一致到 ~1e-6) ----------------
+#if defined(IP_X86)
+__attribute__((target("avx2,fma")))
+static bool ipHasAVX2() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+}
+// 水平 5-tap 二项式 (行内连续, 8 像素/迭代)
+__attribute__((target("avx2,fma")))
+static void gauss5H(const float* __restrict row, float* __restrict trow, int w, const float* k5) {
+    const __m256 k0 = _mm256_set1_ps(k5[0]), k1 = _mm256_set1_ps(k5[1]), k2 = _mm256_set1_ps(k5[2]);
+    const __m256 k3 = _mm256_set1_ps(k5[3]), k4 = _mm256_set1_ps(k5[4]);
+    for (int x = 0; x < 2 && x < w; ++x) {
+        float acc = 0.f;
+        for (int i = -2; i <= 2; ++i) { int xx = std::min(w - 1, std::max(0, x + i)); acc += k5[i + 2] * row[xx]; }
+        trow[x] = acc;
+    }
+    int x = 2;
+    for (; x + 8 <= w - 2; x += 8) {
+        __m256 a = _mm256_mul_ps(k0, _mm256_loadu_ps(row + x - 2));
+        a = _mm256_fmadd_ps(k1, _mm256_loadu_ps(row + x - 1), a);
+        a = _mm256_fmadd_ps(k2, _mm256_loadu_ps(row + x), a);
+        a = _mm256_fmadd_ps(k3, _mm256_loadu_ps(row + x + 1), a);
+        a = _mm256_fmadd_ps(k4, _mm256_loadu_ps(row + x + 2), a);
+        _mm256_storeu_ps(trow + x, a);
+    }
+    for (; x < w - 2; ++x)
+        trow[x] = k5[0] * row[x - 2] + k5[1] * row[x - 1] + k5[2] * row[x] + k5[3] * row[x + 1] + k5[4] * row[x + 2];
+    for (; x < w; ++x) {
+        float acc = 0.f;
+        for (int i = -2; i <= 2; ++i) { int xx = std::min(w - 1, std::max(0, x + i)); acc += k5[i + 2] * row[xx]; }
+        trow[x] = acc;
+    }
+}
+// Sobel/4 + 单位方向归一化 (rsqrt + 1 次牛顿迭代), 直接写入 padded 字段
+__attribute__((target("avx2,fma")))
+static void sobelNormRowAVX2(const float* __restrict r0, const float* __restrict r1,
+                             const float* __restrict r2, float* __restrict dxr, float* __restrict dyr,
+                             int w, float thr2) {
+    const __m256 q = _mm256_set1_ps(0.25f), two = _mm256_set1_ps(2.f);
+    const __m256 vthr = _mm256_set1_ps(thr2), veps = _mm256_set1_ps(1e-12f);
+    const __m256 half = _mm256_set1_ps(0.5f), one5 = _mm256_set1_ps(1.5f);
+    auto scalarPx = [&](int x) {
+        const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+        float gx = (r0[xp] + 2.f * r1[xp] + r2[xp] - r0[xm] - 2.f * r1[xm] - r2[xm]) * 0.25f;
+        float gy = (r2[xm] + 2.f * r2[x] + r2[xp] - r0[xm] - 2.f * r0[x] - r0[xp]) * 0.25f;
+        float m = std::sqrt(gx * gx + gy * gy);
+        if (m >= std::sqrt(thr2) && m > 1e-6f) { dxr[x] = gx / m; dyr[x] = gy / m; }
+        else { dxr[x] = 0.f; dyr[x] = 0.f; }
+    };
+    scalarPx(0);  // 左边界列 (clamp)
+    int x = 1;
+    for (; x + 8 <= w - 1; x += 8) {
+        const __m256 gx = _mm256_mul_ps(_mm256_sub_ps(
+            _mm256_add_ps(_mm256_loadu_ps(r0 + x + 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r1 + x + 1)), _mm256_loadu_ps(r2 + x + 1))),
+            _mm256_add_ps(_mm256_loadu_ps(r0 + x - 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r1 + x - 1)), _mm256_loadu_ps(r2 + x - 1)))), q);
+        const __m256 gy = _mm256_mul_ps(_mm256_sub_ps(
+            _mm256_add_ps(_mm256_loadu_ps(r2 + x - 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r2 + x)), _mm256_loadu_ps(r2 + x + 1))),
+            _mm256_add_ps(_mm256_loadu_ps(r0 + x - 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r0 + x)), _mm256_loadu_ps(r0 + x + 1)))), q);
+        const __m256 mag2 = _mm256_fmadd_ps(gx, gx, _mm256_mul_ps(gy, gy));
+        __m256 mi = _mm256_rsqrt_ps(mag2);
+        // 牛顿迭代: mi = mi * (1.5 - 0.5*mag2*mi*mi)
+        __m256 u = _mm256_mul_ps(mi, mi);
+        u = _mm256_mul_ps(u, mag2);
+        mi = _mm256_mul_ps(mi, _mm256_fnmadd_ps(half, u, one5));
+        __m256 ok = _mm256_and_ps(_mm256_cmp_ps(mag2, vthr, _CMP_GE_OQ), _mm256_cmp_ps(mag2, veps, _CMP_GT_OQ));
+        _mm256_storeu_ps(dxr + x, _mm256_and_ps(_mm256_mul_ps(gx, mi), ok));
+        _mm256_storeu_ps(dyr + x, _mm256_and_ps(_mm256_mul_ps(gy, mi), ok));
+    }
+    for (; x < w - 1; ++x) scalarPx(x);
+    if (w >= 2) scalarPx(w - 1);  // 右边界列 (clamp)
+}
+#endif  // IP_X86
+
+void gradientFieldPadded(const Image32f& img, float minContrast, int pad, GradField& out) {
+    // 与 gradientField()+padField() 结果逐位一致, 但直接写入 padded 布局,
+    // 省掉整图 assign + 整图 memcpy (每层节省数 MB 内存流量)
+    const int w = img.w, h = img.h;
+    const int wp = w + 2 * pad, hp = h + 2 * pad;
+    out.w = wp; out.h = hp;
+    out.dx.assign((size_t)wp * hp, 0.f);
+    out.dy.assign((size_t)wp * hp, 0.f);
+    out.mag.clear();
+
+    static const float k5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
+    // 中间缓冲按线程复用 (同尺寸连续调用避免每帧堆分配)
+#if defined(IP_X86)
+    static thread_local Image32f tmpReuse;
+    static thread_local bool tmpAvx2 = ipHasAVX2();
+    const bool useAVX2 = tmpAvx2;
+    if (tmpReuse.w != w || tmpReuse.h != h) tmpReuse = Image32f(w, h);
+    Image32f& tmp = tmpReuse;
+#else
+    Image32f tmp(w, h);
+    const bool useAVX2 = false;
+#endif
+    const float thr2 = minContrast * minContrast;
+    const int nth = std::max(1u, std::thread::hardware_concurrency());
+    auto rangeOf = [&](int tid, int& y0, int& y1) {
+        int chunk = (h + nth - 1) / nth;
+        y0 = std::min(h, tid * chunk);
+        y1 = std::min(h, y0 + chunk);
+    };
+    parallelFor(nth, nth, [&](int tid, int) {
+        int y0, y1; rangeOf(tid, y0, y1);
+        for (int y = y0; y < y1; ++y) {
+            const float* row = &img.data[(size_t)y * w];
+            float* trow = &tmp.data[(size_t)y * w];
+#if defined(IP_X86)
+            if (useAVX2) gauss5H(row, trow, w, k5);
+            else
+#endif
+            {
+                for (int x = 0; x < w; ++x) {
+                    float acc = 0.f;
+                    for (int i = -2; i <= 2; ++i) {
+                        int xx = std::min(w - 1, std::max(0, x + i));
+                        acc += k5[i + 2] * row[xx];
+                    }
+                    trow[x] = acc;
+                }
+            }
+        }
+    });
+    parallelFor(nth, nth, [&](int tid, int) {
+        int y0, y1; rangeOf(tid, y0, y1);
+        for (int y = y0; y < y1; ++y) {
+            const int ym = std::max(0, y - 1), yp = std::min(h - 1, y + 1);
+            const float* r0 = &tmp.data[(size_t)ym * w];
+            const float* r1 = &tmp.data[(size_t)y * w];
+            const float* r2 = &tmp.data[(size_t)yp * w];
+            float* dxr = &out.dx[(size_t)(y + pad) * wp + pad];
+            float* dyr = &out.dy[(size_t)(y + pad) * wp + pad];
+#if defined(IP_X86)
+            if (useAVX2) sobelNormRowAVX2(r0, r1, r2, dxr, dyr, w, thr2);
+            else
+#endif
+            {
+                for (int x = 0; x < w; ++x) {
+                    const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+                    float gx = (r0[xp] + 2.f * r1[xp] + r2[xp] - r0[xm] - 2.f * r1[xm] - r2[xm]) * 0.25f;
+                    float gy = (r2[xm] + 2.f * r2[x] + r2[xp] - r0[xm] - 2.f * r0[x] - r0[xp]) * 0.25f;
+                    float m = std::sqrt(gx * gx + gy * gy);
+                    if (m >= minContrast && m > 1e-6f) {
+                        dxr[x] = gx / m;
+                        dyr[x] = gy / m;
+                    }
+                }
+            }
+        }
+    });
+}
+
+void gradientField(const Image32f& img, float minContrast, GradField& out, bool withMag) {
+    const int w = img.w, h = img.h;
+    out.w = w; out.h = h;
+    out.dx.assign((size_t)w * h, 0.f);
+    out.dy.assign((size_t)w * h, 0.f);
+    if (withMag) out.mag.assign((size_t)w * h, 0.f);
+    else out.mag.clear();
+
+    // σ=1 平滑 (5-tap 二项式, 可分离) + Sobel/4 + 归一化, 按行块并行
+    static const float k5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
+#if defined(IP_X86)
+    static thread_local Image32f tmpReuse;
+    static thread_local bool tmpAvx2 = ipHasAVX2();
+    const bool useAVX2 = tmpAvx2;
+    if (tmpReuse.w != w || tmpReuse.h != h) tmpReuse = Image32f(w, h);
+    Image32f& tmp = tmpReuse;
+#else
+    Image32f tmp(w, h);
+    const bool useAVX2 = false;
+#endif
+    const float thr2 = minContrast * minContrast;
+    const int nth = std::max(1u, std::thread::hardware_concurrency());
+    auto rangeOf = [&](int tid, int& y0, int& y1) {
+        int chunk = (h + nth - 1) / nth;
+        y0 = std::min(h, tid * chunk);
+        y1 = std::min(h, y0 + chunk);
+    };
+    parallelFor(nth, nth, [&](int tid, int) {
+        int y0, y1; rangeOf(tid, y0, y1);
+        for (int y = y0; y < y1; ++y) {
+            const float* row = &img.data[(size_t)y * w];
+            float* trow = &tmp.data[(size_t)y * w];
+#if defined(IP_X86)
+            if (useAVX2) gauss5H(row, trow, w, k5);
+            else
+#endif
+            {
+                for (int x = 0; x < w; ++x) {
+                    float acc = 0.f;
+                    for (int i = -2; i <= 2; ++i) {
+                        int xx = std::min(w - 1, std::max(0, x + i));
+                        acc += k5[i + 2] * row[xx];
+                    }
+                    trow[x] = acc;
+                }
+            }
+        }
+    });
+    parallelFor(nth, nth, [&](int tid, int) {
+        int y0, y1; rangeOf(tid, y0, y1);
+        for (int y = y0; y < y1; ++y) {
+            const int ym = std::max(0, y - 1), yp = std::min(h - 1, y + 1);
+            const float* r0 = &tmp.data[(size_t)ym * w];
+            const float* r1 = &tmp.data[(size_t)y * w];
+            const float* r2 = &tmp.data[(size_t)yp * w];
+            float* dxr = &out.dx[(size_t)y * w];
+            float* dyr = &out.dy[(size_t)y * w];
+            float* mgr = withMag ? &out.mag[(size_t)y * w] : nullptr;
+#if defined(IP_X86)
+            if (useAVX2) sobelNormRowAVX2(r0, r1, r2, dxr, dyr, w, thr2);
+            else
+#endif
+            {
+                for (int x = 0; x < w; ++x) {
+                    const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+                    float gx = (r0[xp] + 2.f * r1[xp] + r2[xp] - r0[xm] - 2.f * r1[xm] - r2[xm]) * 0.25f;
+                    float gy = (r2[xm] + 2.f * r2[x] + r2[xp] - r0[xm] - 2.f * r0[x] - r0[xp]) * 0.25f;
+                    float m = std::sqrt(gx * gx + gy * gy);
+                    if (mgr) mgr[x] = m;
+                    if (m >= minContrast && m > 1e-6f) {
+                        dxr[x] = gx / m;
+                        dyr[x] = gy / m;
+                    }
+                }
+            }
+        }
+    });
+}
+
+// ---------------- 边缘 (Canny 风格) ----------------
+EdgePointSet cannyPoints(const Image32f& img, float minContrast, int minSegLen) {
+    const int w = img.w, h = img.h;
+    Image32f gx, gy;
+    smoothedGradients(img, gx, gy);
+
+    Image32f mag(w, h);
+    for (size_t i = 0; i < mag.data.size(); ++i)
+        mag.data[i] = std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]);
+
+    // 非极大值抑制: 沿梯度方向比较相邻两像素
+    Image8 nms(w, h, 0);
+    for (int y = 1; y < h - 1; ++y) {
+        for (int x = 1; x < w - 1; ++x) {
+            float m = mag.at(x, y);
+            if (m < minContrast) continue;
+            float a = std::fabs(std::atan2(gy.at(x, y), gx.at(x, y)));  // [0, pi]
+            int dx1 = 0, dy1 = 0, dx2 = 0, dy2 = 0;
+            if (a < M_PI / 8.f || a >= 7.f * M_PI / 8.f) { dx1 = 1; dx2 = -1; }             // 梯度~水平
+            else if (a < 3.f * M_PI / 8.f) { dx1 = 1; dy1 = 1; dx2 = -1; dy2 = -1; }        // ~45°
+            else if (a < 5.f * M_PI / 8.f) { dy1 = 1; dy2 = -1; }                           // ~竖直
+            else { dx1 = 1; dy1 = -1; dx2 = -1; dy2 = 1; }                                  // ~135°
+            if (m >= mag.at(x + dx1, y + dy1) && m >= mag.at(x + dx2, y + dy2))
+                nms.at(x, y) = 255;
+        }
+    }
+
+    // 边缘段过滤: 8 连通域长度 >= minSegLen 才保留 (抑制噪声短边)
+    EdgePointSet out;
+    if (minSegLen > 1) {
+        Image8 keep(w, h, 0);
+        std::vector<int> stack;
+        std::vector<uint8_t> visited((size_t)w * h, 0);
+        std::vector<int> comp;
+        for (int y = 0; y < h; ++y) {
+            for (int x = 0; x < w; ++x) {
+                size_t idx = (size_t)y * w + x;
+                if (!nms.at(x, y) || visited[idx]) continue;
+                comp.clear();
+                stack.clear();
+                stack.push_back(idx);
+                visited[idx] = 1;
+                while (!stack.empty()) {
+                    int cur = stack.back(); stack.pop_back();
+                    comp.push_back(cur);
+                    int cx = cur % w, cy = cur / w;
+                    for (int dy = -1; dy <= 1; ++dy)
+                        for (int dx = -1; dx <= 1; ++dx) {
+                            if (!dx && !dy) continue;
+                            int nx = cx + dx, ny = cy + dy;
+                            if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                            size_t nidx = (size_t)ny * w + nx;
+                            if (nms.at(nx, ny) && !visited[nidx]) {
+                                visited[nidx] = 1;
+                                stack.push_back(nidx);
+                            }
+                        }
+                }
+                if ((int)comp.size() >= minSegLen)
+                    for (int c : comp) keep.data[(size_t)c] = 255;
+            }
+        }
+        nms = keep;
+    }
+
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x)
+            if (nms.at(x, y)) {
+                float m = mag.at(x, y);
+                out.x.push_back(x);
+                out.y.push_back(y);
+                out.gx.push_back(m > 1e-6f ? gx.at(x, y) / m : 0.f);
+                out.gy.push_back(m > 1e-6f ? gy.at(x, y) / m : 0.f);
+                out.mag.push_back(m);
+            }
+    return out;
+}
+
+// ---------------- 阈值与区域 ----------------
+int otsuThreshold(const Image8& im) {
+    double hist[256] = {0};
+    for (uint8_t v : im.data) hist[v] += 1.0;
+    double total = (double)im.data.size();
+    double sumAll = 0;
+    for (int i = 0; i < 256; ++i) sumAll += i * hist[i];
+    double sumB = 0, wB = 0, best = -1;
+    int thr = 128;
+    for (int t = 0; t < 256; ++t) {
+        wB += hist[t];
+        if (wB == 0) continue;
+        double wF = total - wB;
+        if (wF == 0) break;
+        sumB += t * hist[t];
+        double mB = sumB / wB, mF = (sumAll - sumB) / wF;
+        double between = wB * wF * (mB - mF) * (mB - mF);
+        if (between > best) { best = between; thr = t; }
+    }
+    return thr;
+}
+
+Rect largestComponentBBox(const Image8& mask) {
+    const int w = mask.w, h = mask.h;
+    std::vector<uint8_t> visited((size_t)w * h, 0);
+    std::vector<int> stack, comp;
+    Rect best;
+    int64_t bestArea = -1;
+    for (int y = 0; y < h; ++y)
+        for (int x = 0; x < w; ++x) {
+            size_t idx = (size_t)y * w + x;
+            if (!mask.at(x, y) || visited[idx]) continue;
+            comp.clear(); stack.clear();
+            stack.push_back(idx); visited[idx] = 1;
+            int x0 = x, x1 = x, y0 = y, y1 = y;
+            while (!stack.empty()) {
+                int cur = stack.back(); stack.pop_back();
+                comp.push_back(cur);
+                int cx = cur % w, cy = cur / w;
+                x0 = std::min(x0, cx); x1 = std::max(x1, cx);
+                y0 = std::min(y0, cy); y1 = std::max(y1, cy);
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        if (!dx && !dy) continue;
+                        int nx = cx + dx, ny = cy + dy;
+                        if (nx < 0 || ny < 0 || nx >= w || ny >= h) continue;
+                        size_t nidx = (size_t)ny * w + nx;
+                        if (mask.at(nx, ny) && !visited[nidx]) {
+                            visited[nidx] = 1;
+                            stack.push_back(nidx);
+                        }
+                    }
+            }
+            if ((int64_t)comp.size() > bestArea) {
+                bestArea = (int64_t)comp.size();
+                best = Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+            }
+        }
+    return best;
+}
+
+Rect autoPartRoi(const Image8& im, int margin) {
+    int thr = otsuThreshold(im);
+    // 零件为暗色目标: 取较小类; 若暗色像素超过一半, 说明目标偏亮, 取亮类
+    int64_t dark = 0;
+    for (uint8_t v : im.data) if ((int)v < thr) ++dark;
+    bool partIsDark = dark * 2 <= (int64_t)im.data.size();
+    Image8 mask(im.w, im.h, 0);
+    for (int i = 0; i < im.w * im.h; ++i) {
+        bool isPart = partIsDark ? ((int)im.data[i] < thr) : ((int)im.data[i] >= thr);
+        if (isPart) mask.data[i] = 255;
+    }
+    Rect bb = largestComponentBBox(mask);
+    if (!bb.valid()) return Rect(0, 0, im.w, im.h);
+    int x0 = std::max(0, bb.x - margin), y0 = std::max(0, bb.y - margin);
+    int x1 = std::min(im.w - 1, bb.x1() + margin);
+    int y1 = std::min(im.h - 1, bb.y1() + margin);
+    return Rect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+}
+
+// ---------------- 仿射 ----------------
+Aff2 Aff2::inverse() const {
+    double det = a * d - b * c;
+    if (std::fabs(det) < 1e-12) det = 1e-12;
+    Aff2 r;
+    r.a = d / det; r.b = -b / det;
+    r.c = -c / det; r.d = a / det;
+    r.e = -(r.a * e + r.b * f);
+    r.f = -(r.c * e + r.d * f);
+    return r;
+}
+
+Aff2 makeRigid(double thetaRad, double s, double ox, double oy, double tx, double ty) {
+    double cs = std::cos(thetaRad) * s, sn = std::sin(thetaRad) * s;
+    Aff2 r;
+    r.a = cs;  r.b = -sn;
+    r.c = sn;  r.d = cs;
+    r.e = tx - (r.a * ox + r.b * oy);
+    r.f = ty - (r.c * ox + r.d * oy);
+    return r;
+}
+
+// ---------------- 计时 ----------------
+double nowMs() {
+    using namespace std::chrono;
+    return duration_cast<duration<double, std::milli>>(steady_clock::now().time_since_epoch()).count();
+}
+
+}  // namespace sm

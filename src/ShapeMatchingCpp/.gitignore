@@ -1,0 +1,9 @@
+# 构建产物
+build/
+*.o
+*.a
+*.so
+__pycache__/
+*.pyc
+# 运行生成的 BMP 可视化 (PNG 已保留; bench 每次重新生成)
+results/*.bmp

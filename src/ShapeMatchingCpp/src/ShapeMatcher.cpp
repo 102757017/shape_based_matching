@@ -1,0 +1,1490 @@
+// ============================================================================
+// ShapeMatcher.cpp - 基于梯度方向的形状匹配核心实现
+//
+// 算法链 (与 VisionMaster 高精度匹配公开原理对应):
+//  1) createModel: 金字塔 + Canny式边缘点(NMS+最小对比度+最短边缘段) + 梯度方向特征
+//  2) find: 顶层穷尽扫描(贪心评分+早期终止) -> 逐层候选精化 -> 原图层亚像素抛物线拟合
+//  3) 多目标: 候选 NMS + 最大重叠率抑制
+// ============================================================================
+#include "sm/ShapeMatcher.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#if defined(__x86_64__) || defined(__i386__)
+#include <immintrin.h>
+#define SM_X86 1
+#endif
+
+namespace sm {
+
+static inline double deg2rad(double d) { return d * kPi / 180.0; }
+static inline double rad2deg(double r) { return r * 180.0 / kPi; }
+
+// 把角度规范到 [start, start+extent); extent>=360 时按圆周回绕
+static inline double normAngle(double a, double start, double extent) {
+    if (extent >= 360.0) {
+        while (a < start) a += 360.0;
+        while (a >= start + 360.0) a -= 360.0;
+        return a;
+    }
+    return std::min(std::max(a, start), start + extent);
+}
+static inline double angDiffDeg(double a, double b) {
+    double d = std::fabs(a - b);
+    while (d > 180.0) d = 360.0 - d;
+    return d;
+}
+
+// ---------------- 内部数据 ----------------
+struct RotNN {          // 整数化旋转模型点 (顶层/精化层最近邻评分)
+    std::vector<int16_t> ix, iy;
+    std::vector<int32_t> off;   // 预计算偏移 off = iy*Wp + ix (字段已加 pad 时免边界检查)
+    std::vector<float> dx, dy;
+    int n = 0;
+};
+struct RotF {           // 浮点旋转模型点 (原图层双线性评分/亚像素)
+    std::vector<float> px, py, dx, dy;
+    int n = 0;
+};
+struct Cand {
+    float x = 0, y = 0, ang = 0, scale = 1, score = 0;
+};
+
+struct ShapeMatcher::Impl {
+    MatcherParams P;
+    Rect roi;                          // 模版 ROI (模版原图坐标)
+    int L = 0;                         // 金字塔层数
+    double step0 = 0;                  // 第 0 层角度步长(度)
+    double origin0x = 0, origin0y = 0; // 旋转中心 (第 0 层 ROI 裁剪图坐标)
+    double diameter = 0;               // 模型直径
+    Image8   templCrop;                // 模版 ROI 裁剪图
+    Image32f templCropF;
+    Image8   tplMask;                  // 模版侧掩膜 (ROI 裁剪坐标, 0=排除); 空=无掩膜
+    std::vector<float> partMaskF;      // 零件掩膜 (惰性构建, 用于 NCC 验证)
+
+    struct Level {
+        int w = 0, h = 0;
+        int n = 0;
+        std::vector<float> px, py, dx, dy;  // 相对旋转中心, 本层坐标
+    };
+    std::vector<Level> lv;
+    std::vector<std::pair<float, float>> debugPts0;  // 第0层特征点(ROI坐标)
+    AutoParamReport rep;               // 自动参数报告 (createModel 填充)
+
+    // ---- find() 跨帧缓冲池 (mutable: find 为 const; 同尺寸连续调用时避免每帧
+    //      数十 MB 的金字塔/梯度场/候选向量堆分配与缺页, 视频流场景收益明显) ----
+    mutable std::vector<Image32f> pyrPool;
+    mutable std::vector<GradField> fieldPool;
+    mutable std::vector<std::vector<float>> accPool;
+    mutable std::vector<std::vector<Cand>> candPool;   // 顶层候选 + 精化输出复用
+    mutable std::vector<int> rowBasePool;
+    // 顶层旋转模型跨帧缓存 (键见 findCore)
+    mutable std::vector<RotNN> rotCacheTop;
+    mutable uint64_t rotKey = 0;
+
+    int nthreads() const { return P.threads > 0 ? P.threads : std::max(1, (int)std::thread::hardware_concurrency()); }
+
+    double stepAt(int level) const { return step0 * std::pow(2.0, level); }
+    int numAngle(int level) const {
+        double st = stepAt(level);
+        return std::max(1, (int)std::floor(P.angleExtent / st + 0.5));
+    }
+    double angleAt(int level, int ai) const { return normAngle(P.angleStart + ai * stepAt(level), P.angleStart, P.angleExtent); }
+
+    // 缩放网格: 与角度同理遂层加倍, 锚点在 [scaleMin, scaleMax] 中点
+    double stepS0 = 0.02;  // 第 0 层缩放步长 (创建时自动计算)
+    double scaleStepAt(int level) const { return stepS0 * std::pow(2.0, level); }
+    std::vector<double> scaleGrid(int level) const {
+        if (!P.useScale) return {1.0};
+        double mid = 0.5 * (P.scaleMin + P.scaleMax);
+        double st = scaleStepAt(level);
+        int kmin = (int)std::ceil((P.scaleMin - mid) / st - 1e-9);
+        int kmax = (int)std::floor((P.scaleMax - mid) / st + 1e-9);
+        std::vector<double> g;
+        if (kmax < kmin) { g.push_back(std::min(P.scaleMax, std::max(P.scaleMin, mid))); return g; }
+        for (int k = kmin; k <= kmax; ++k) g.push_back(mid + k * st);
+        return g;
+    }
+    double clampScale(double s) const { return P.useScale ? std::min(P.scaleMax, std::max(P.scaleMin, s)) : 1.0; }
+
+    void buildRotNN(const Level& l, double thetaRad, double s, RotNN& out, int Wp, int capN = -1) const {
+        int n = (capN > 0 && capN < l.n) ? capN : l.n;
+        out.n = n;
+        out.ix.resize(n); out.iy.resize(n);
+        out.off.resize(n);
+        out.dx.resize(n); out.dy.resize(n);
+        const float cs = (float)std::cos(thetaRad) * (float)s;
+        const float sn = (float)std::sin(thetaRad) * (float)s;
+        for (int i = 0; i < n; ++i) {
+            float px = l.px[i], py = l.py[i];
+            int rx = (int)lrintf(cs * px - sn * py);
+            int ry = (int)lrintf(sn * px + cs * py);
+            out.ix[i] = (int16_t)rx;
+            out.iy[i] = (int16_t)ry;
+            out.off[i] = (int32_t)ry * Wp + rx;
+            float dxv = l.dx[i], dyv = l.dy[i];
+            out.dx[i] = cs / (float)s * dxv - sn / (float)s * dyv;  // 方向只旋转不缩放
+            out.dy[i] = sn / (float)s * dxv + cs / (float)s * dyv;
+        }
+        // 归一化方向 (旋转保范, 此处仅消除浮点误差)
+        for (int i = 0; i < n; ++i) {
+            float m = std::sqrt(out.dx[i] * out.dx[i] + out.dy[i] * out.dy[i]);
+            if (m > 1e-6f) { out.dx[i] /= m; out.dy[i] /= m; }
+        }
+    }
+    void buildRotF(const Level& l, double thetaRad, double s, RotF& out, int capN = -1) const {
+        int n = (capN > 0 && capN < l.n) ? capN : l.n;
+        out.n = n;
+        out.px.resize(n); out.py.resize(n);
+        out.dx.resize(n); out.dy.resize(n);
+        const float cs = (float)std::cos(thetaRad), sn = (float)std::sin(thetaRad);
+        for (int i = 0; i < n; ++i) {
+            float px = l.px[i], py = l.py[i];
+            out.px[i] = (float)s * (cs * px - sn * py);
+            out.py[i] = (float)s * (sn * px + cs * py);
+            float dxv = l.dx[i], dyv = l.dy[i];
+            out.dx[i] = cs * dxv - sn * dyv;
+            out.dy[i] = sn * dxv + cs * dyv;
+        }
+    }
+};
+
+// ---------------- 评分核 ----------------
+// 早期终止: 每 8 点检查一次"部分和均值", 低于 ref-margin 立即放弃。
+// 背景/杂乱位置的均值在 8~16 点即收敛到噪声水平 (~0.05~0.25), 远早于跑完全部点;
+// margin 随点数增加而收紧 (前 8 点波动大, 放宽到 0.25), 保证真匹配不会被误杀。
+static inline float abortMargin(int c) {
+    if (c <= 8)  return 0.25f;
+    if (c <= 16) return 0.18f;
+    if (c <= 32) return 0.14f;
+    if (c <= 64) return 0.12f;
+    return 0.10f;
+}
+
+// ---------------- AVX2 辅助 (需在使用前定义) ----------------
+#ifdef SM_X86
+// 标准 SSE3 水平求和: v=[a,b,c,d] -> a+b+c+d
+__attribute__((target("sse3")))
+static inline float hsum128(__m128 v) {
+    __m128 shuf = _mm_movehdup_ps(v);        // [b,b,d,d]
+    __m128 sums = _mm_add_ps(v, shuf);       // [a+b, *, c+d, *]
+    shuf        = _mm_movehl_ps(shuf, sums); // [c+d, *, *, *]
+    sums        = _mm_add_ss(sums, shuf);    // (a+b)+(c+d)
+    return _mm_cvtss_f32(sums);
+}
+static inline bool cpuHasAVX2FMA() {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
+}
+#endif
+
+// 带边界检查版 (原图层整数粗定位用, 字段未加 pad)
+// AVX2: clamp+mask gather —— 越界索引 clamp 到合法域后用比较掩码将贡献置零,
+// 分数语义与标量版完全一致 (越界点按 0 分计入分母 n)。
+#ifdef SM_X86
+__attribute__((target("avx2,fma")))
+static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, int ty, float ref, bool* aborted) {
+    const int n = m.n;
+    const int32_t* __restrict off = m.off.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    const __m256i vbase = _mm256_set1_epi32(ty * g.w + tx);
+    const __m256i vmaxIdx = _mm256_set1_epi32(g.w * g.h - 1);
+    const __m256i vzeroi = _mm256_setzero_si256();
+    const __m256 vzero = _mm256_setzero_ps();
+    __m256 vsum = vzero;
+    float tail = 0.f;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i vidx = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(off + i)), vbase);
+        // clamp 到 [0, w*h-1] 并记录合法性掩码
+        const __m256i vcl = _mm256_max_epi32(_mm256_min_epi32(vidx, vmaxIdx), vzeroi);
+        const __m256i vmask = _mm256_cmpeq_epi32(vidx, vcl);
+        const __m256 vgx = _mm256_i32gather_ps(gdx, vcl, 4);
+        const __m256 vgy = _mm256_i32gather_ps(gdy, vcl, 4);
+        __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
+        vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
+        vd = _mm256_and_ps(_mm256_max_ps(vd, vzero), _mm256_castsi256_ps(vmask));
+        vsum = _mm256_add_ps(vsum, vd);
+        const int c = i + 8;
+        const float s = hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1)));
+        if (s < (float)c * (ref - abortMargin(c))) { *aborted = true; return -1.f; }
+    }
+    for (; i < n; ++i) {
+        const int x = tx + (int)m.ix[i], y = ty + (int)m.iy[i];
+        if ((unsigned)x < (unsigned)g.w && (unsigned)y < (unsigned)g.h) {
+            const size_t k = (size_t)y * g.w + x;
+            const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
+            if (d > 0.f) tail += d;
+        }
+    }
+    *aborted = false;
+    return (hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1))) + tail) / (float)n;
+}
+#endif
+static inline float scoreSafe(const GradField& g, const RotNN& m, int tx, int ty, float ref, bool* aborted) {
+#ifdef SM_X86
+    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && cpuHasAVX2FMA();
+    if (kAVX2) return scoreSafeAVX2(g, m, tx, ty, ref, aborted);
+#endif
+    const int n = m.n;
+    const int16_t* __restrict ix = m.ix.data();
+    const int16_t* __restrict iy = m.iy.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    const int w = g.w, h = g.h;
+    float sum = 0.f;
+    for (int i = 0; i < n; ++i) {
+        const int x = tx + ix[i], y = ty + iy[i];
+        if ((unsigned)x < (unsigned)w && (unsigned)y < (unsigned)h) {
+            const size_t k = (size_t)y * w + x;
+            const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
+            if (d > 0.f) sum += d;  // 负值截断 -> 抗遮挡/抗杂乱
+        }
+        if ((i & 7) == 7) {
+            const int c = i + 1;
+            if (sum < (float)c * (ref - abortMargin(c))) { *aborted = true; return -1.f; }
+        }
+    }
+    *aborted = false;
+    return sum / (float)n;
+}
+
+// 无边界检查版 (金字塔层字段已加 pad, off[] 预计算) —— 顶层扫描/精化层主力内核
+static inline float scorePadScalar(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
+    const int n = m.n;
+    const int32_t* __restrict off = m.off.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    float sum = 0.f;
+    int i = 0;
+    for (; i < n; ++i) {
+        const size_t k = (size_t)(base + off[i]);
+        const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
+        if (d > 0.f) sum += d;
+        if ((i & 7) == 7) {
+            const int c = i + 1;
+            if (sum < (float)c * (ref - abortMargin(c))) { *aborted = true; return -1.f; }
+        }
+    }
+    *aborted = false;
+    return sum / (float)n;
+}
+
+// 完整评分 (padded, 无提前终止) —— 区分度分析/需要精确名次时使用
+static inline float scoreFullPad(const GradField& g, const RotNN& m, int base) {
+    const int n = m.n;
+    const int32_t* __restrict off = m.off.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    float sum = 0.f;
+    for (int i = 0; i < n; ++i) {
+        const size_t k = (size_t)(base + off[i]);
+        const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
+        if (d > 0.f) sum += d;
+    }
+    return sum / (float)n;
+}
+
+#ifdef SM_X86
+// AVX2 gather + FMA 版 scorePad: 8 点/迭代, 运行时 CPU 检测后启用
+__attribute__((target("avx2,fma")))
+static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
+    const int n = m.n;
+    const int32_t* __restrict off = m.off.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    const __m256i vbase = _mm256_set1_epi32(base);
+    const __m256 vzero = _mm256_setzero_ps();
+    __m256 vsum = vzero;
+    float tail = 0.f;
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256i vidx = _mm256_add_epi32(_mm256_loadu_si256((const __m256i*)(off + i)), vbase);
+        const __m256 vgx = _mm256_i32gather_ps(gdx, vidx, 4);
+        const __m256 vgy = _mm256_i32gather_ps(gdy, vidx, 4);
+        __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
+        vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
+        vsum = _mm256_add_ps(vsum, _mm256_max_ps(vd, vzero));
+        const int c = i + 8;
+        const float s = hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1)));
+        if (s < (float)c * (ref - abortMargin(c))) { *aborted = true; return -1.f; }
+    }
+    for (; i < n; ++i) {
+        const size_t k = (size_t)(base + off[i]);
+        const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
+        if (d > 0.f) tail += d;
+    }
+    *aborted = false;
+    return (hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1))) + tail) / (float)n;
+}
+#endif
+
+// 分发: 优先 AVX2, 否则标量 (环境变量 SM_NO_AVX2=1 可强制标量, 用于 A/B 验证)
+static float scorePad(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
+#ifdef SM_X86
+    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && cpuHasAVX2FMA();
+    if (kAVX2) return scorePadAVX2(g, m, base, ref, aborted);
+#endif
+    return scorePadScalar(g, m, base, ref, aborted);
+}
+
+// ---------------- 顶层行扫累加评分 (借鉴 LINEMOD similarity 的累加图思想) ----------------
+// 旧内核: 逐位置评分 (每位置一次 gather 加载 40 点) -> gather 延迟主导。
+// 新内核: 点主序。固定一个 (角度,缩放) 组合, 让每个模型点对整张累加图做一次
+//   "平移行加法": 源地址在行内连续 (tx 与 tx+1 的梯度地址差 1), 可以用连续
+//   _mm256_loadu_ps 代替 gather, 且无分支无早退; 全部点加完后在 acc 图上找峰。
+// 分数语义与逐位置评分完全一致 (sum of max(0, dot)/n), 仅计算顺序不同。
+// 顶层字段极小 (如 91x74 = 6.5KB), 整个 acc 图驻留 L1 缓存, 带宽不是瓶颈。
+//
+// 安全性: 源行/列由 padTop 保证 (padTop >= rTop*1.1 + 3 > rTop + 1), 因此
+//   (ty+padTop+iy) in [padTop-rTop, padTop+H0-1+rTop] 恒在 [0, g.h) 内,
+//   列同理 -> 免边界检查。调用方必须维持该 pad 约定 (find() 中已满足)。
+#if defined(SM_X86)
+__attribute__((target("avx2,fma")))
+static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
+                           int W0, int H0, std::vector<float>& acc) {
+    const int Wp = g.w;
+    const int n = m.n;
+    const int16_t* __restrict ixv = m.ix.data();
+    const int16_t* __restrict iyv = m.iy.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    acc.assign((size_t)W0 * H0, 0.f);
+    const __m256 vzero = _mm256_setzero_ps();
+    for (int j = 0; j < n; ++j) {
+        const int iy = iyv[j], ix = ixv[j];
+        const float ax = mdx[j], ay = mdy[j];
+        const __m256 vax = _mm256_set1_ps(ax);
+        const __m256 vay = _mm256_set1_ps(ay);
+        const int srcRow0 = padTop + iy;
+        const int srcCol0 = padTop + ix;
+        for (int ty = 0; ty < H0; ++ty) {
+            const float* s1 = gdx + (size_t)(srcRow0 + ty) * Wp + srcCol0;
+            const float* s2 = gdy + (size_t)(srcRow0 + ty) * Wp + srcCol0;
+            float* a = acc.data() + (size_t)ty * W0;
+            int tx = 0;
+            for (; tx + 8 <= W0; tx += 8) {
+                __m256 va = _mm256_loadu_ps(a + tx);
+                __m256 d = _mm256_mul_ps(vax, _mm256_loadu_ps(s1 + tx));
+                d = _mm256_fmadd_ps(vay, _mm256_loadu_ps(s2 + tx), d);
+                va = _mm256_add_ps(va, _mm256_max_ps(d, vzero));
+                _mm256_storeu_ps(a + tx, va);
+            }
+            for (; tx < W0; ++tx) {
+                const float d = ax * s1[tx] + ay * s2[tx];
+                a[tx] += d > 0.f ? d : 0.f;
+            }
+        }
+    }
+}
+#endif
+static void scanTopRowScalar(const GradField& g, const RotNN& m, int padTop,
+                             int W0, int H0, std::vector<float>& acc) {
+    const int Wp = g.w;
+    const int n = m.n;
+    const int16_t* __restrict ixv = m.ix.data();
+    const int16_t* __restrict iyv = m.iy.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    const float* __restrict gdx = g.dx.data();
+    const float* __restrict gdy = g.dy.data();
+    acc.assign((size_t)W0 * H0, 0.f);
+    for (int j = 0; j < n; ++j) {
+        const int iy = iyv[j], ix = ixv[j];
+        const float ax = mdx[j], ay = mdy[j];
+        const int srcRow0 = padTop + iy;
+        const int srcCol0 = padTop + ix;
+        for (int ty = 0; ty < H0; ++ty) {
+            const float* s1 = gdx + (size_t)(srcRow0 + ty) * Wp + srcCol0;
+            const float* s2 = gdy + (size_t)(srcRow0 + ty) * Wp + srcCol0;
+            float* a = acc.data() + (size_t)ty * W0;
+            for (int tx = 0; tx < W0; ++tx) {
+                const float d = ax * s1[tx] + ay * s2[tx];
+                if (d > 0.f) a[tx] += d;
+            }
+        }
+    }
+}
+static void scanTopRow(const GradField& g, const RotNN& m, int padTop,
+                       int W0, int H0, std::vector<float>& acc) {
+#ifdef SM_X86
+    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && cpuHasAVX2FMA();
+    if (kAVX2) return scanTopRowAVX2(g, m, padTop, W0, H0, acc);
+#endif
+    return scanTopRowScalar(g, m, padTop, W0, H0, acc);
+}
+
+// 字段加 pad 零边界 (供免边界检查内核使用)
+static void padField(const GradField& in, int pad, GradField& out) {
+    const int wp = in.w + 2 * pad, hp = in.h + 2 * pad;
+    out.w = wp; out.h = hp;
+    out.dx.assign((size_t)wp * hp, 0.f);
+    out.dy.assign((size_t)wp * hp, 0.f);
+    out.mag.clear();
+    for (int y = 0; y < in.h; ++y) {
+        std::memcpy(&out.dx[(size_t)(y + pad) * wp + pad], &in.dx[(size_t)y * in.w], sizeof(float) * in.w);
+        std::memcpy(&out.dy[(size_t)(y + pad) * wp + pad], &in.dy[(size_t)y * in.w], sizeof(float) * in.w);
+    }
+}
+
+// 双线性评分 (原图层亚像素)
+static float scoreBilinear(const GradField& g, const RotF& m, float tx, float ty) {
+    const int n = m.n;
+    const float* __restrict px = m.px.data();
+    const float* __restrict py = m.py.data();
+    const float* __restrict mdx = m.dx.data();
+    const float* __restrict mdy = m.dy.data();
+    float sum = 0.f;
+    for (int i = 0; i < n; ++i) {
+        const float x = tx + px[i], y = ty + py[i];
+        const float gx = bilinear(g.dx.data(), g.w, g.h, x, y);
+        const float gy = bilinear(g.dy.data(), g.w, g.h, x, y);
+        const float d = mdx[i] * gx + mdy[i] * gy;
+        if (d > 0.f) sum += d;
+    }
+    return sum / (float)n;
+}
+
+// 候选去重 NMS (层内): 平移±1px, 角度±0.75步长, 缩放±0.75步长
+// 窗口收紧到半个格点左右: 金字塔粗层判别力有限, 两个得分接近但不同的峰
+// (例如缩放格点两侧) 都必须存活到下一层精化, 否则会丢掉真实候选
+static std::vector<Cand> nmsCands(std::vector<Cand>& cands, float stepA, float stepS, int maxKeep) {
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.x != b.x) return a.x < b.x;
+        return a.y < b.y;
+    });
+    std::vector<Cand> kept;
+    const float dA = 0.75f * stepA, dS = 0.75f * stepS + 1e-4f;
+    for (const Cand& c : cands) {
+        bool dup = false;
+        for (const Cand& k : kept) {
+            if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
+                angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
+                dup = true; break;
+            }
+        }
+        if (!dup) {
+            kept.push_back(c);
+            if ((int)kept.size() >= maxKeep) break;
+        }
+    }
+    return kept;
+}
+
+// 抛物线顶点: 给定 (x-h, S1), (x, S2), (x+h, S3), 返回顶点偏移
+static inline double parabolaOffset(double Sm, double S0, double Sp, double h, double clampAbs) {
+    double denom = Sm - 2.0 * S0 + Sp;
+    if (denom >= -1e-9) return 0.0;
+    double d = 0.5 * h * (Sm - Sp) / denom;
+    if (d > clampAbs) d = clampAbs;
+    if (d < -clampAbs) d = -clampAbs;
+    return d;
+}
+
+// ---------------- 创建模版 ----------------
+ShapeMatcher::ShapeMatcher() : impl_(new Impl()) {}
+ShapeMatcher::~ShapeMatcher() = default;
+
+bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const MatcherParams& p, std::string* err) {
+    Image8 noMask;
+    return createModel(templ, roiIn, noMask, p, err);
+}
+
+bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Image8& templMaskIn,
+                               const MatcherParams& p, std::string* err) {
+    auto fail = [&](const std::string& msg) { if (err) *err = msg; return false; };
+    Impl& I = *impl_;
+    I.P = p;
+    I.roi = roiIn;
+    if (!I.roi.valid()) I.roi = autoPartRoi(templ, 8);  // 自动 ROI: Otsu + 最大暗色连通域
+    I.roi.x = std::max(0, I.roi.x);
+    I.roi.y = std::max(0, I.roi.y);
+    I.roi.w = std::min(templ.w - I.roi.x, I.roi.w);
+    I.roi.h = std::min(templ.h - I.roi.y, I.roi.h);
+    if (I.roi.w < 24 || I.roi.h < 24) return fail("ROI too small (<24px)");
+
+    // ---- 模版掩膜 (模型侧 dysm): 裁剪到 ROI; 0=排除区域 ----
+    Image8 tplMaskCrop;
+    const bool hasMask = (templMaskIn.w == templ.w && templMaskIn.h == templ.h && !templMaskIn.data.empty());
+    if (hasMask) {
+        tplMaskCrop = Image8(I.roi.w, I.roi.h);
+        for (int y = 0; y < I.roi.h; ++y)
+            std::memcpy(&tplMaskCrop.data[(size_t)y * I.roi.w],
+                        &templMaskIn.data[(size_t)(I.roi.y + y) * templMaskIn.w + I.roi.x], I.roi.w);
+    }
+    I.tplMask = std::move(tplMaskCrop);
+
+    // ---- 裁剪 + 金字塔层数 ----
+    I.templCrop = Image8(I.roi.w, I.roi.h);
+    for (int y = 0; y < I.roi.h; ++y)
+        std::memcpy(&I.templCrop.data[(size_t)y * I.roi.w],
+                    &templ.data[(size_t)(I.roi.y + y) * templ.w + I.roi.x], I.roi.w);
+    I.templCropF = toFloat(I.templCrop);
+
+    // ---- 自动参数 (VM 风格): 最小对比度 / 最短边缘段 由模版梯度分布计算 ----
+    bool mcAuto = false, melAuto = false;
+    if (I.P.minContrast <= 0) {
+        mcAuto = true;
+        Image32f gx, gy;
+        smoothedGradients(I.templCropF, gx, gy);
+        std::vector<float> mags;
+        mags.reserve(gx.data.size());
+        for (size_t i = 0; i < gx.data.size(); ++i)
+            mags.push_back(std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]));
+        std::sort(mags.begin(), mags.end());
+        // 强边缘像素集中在幅值分布尾部; 用 P90 的固定比例作门限, 随模版整体对比度自适应
+        float m90 = mags[(size_t)((mags.size() - 1) * 0.90)];
+        I.P.minContrast = std::min(60.0, std::max(5.0, 0.40 * (double)m90));
+    }
+    if (I.P.minEdgeLen <= 0) {
+        melAuto = true;
+        I.P.minEdgeLen = std::min(16, std::max(4, std::min(I.roi.w, I.roi.h) / 25));
+    }
+
+    int L = I.P.numLevels;
+    if (L <= 0) {
+        int minDim = std::min(I.roi.w, I.roi.h);
+        L = 1;
+        while (((minDim >> L) >= 12) && L < 7) ++L;
+    }
+    L = std::max(2, std::min(L, 7));
+    while (L > 2 && (std::min(I.roi.w, I.roi.h) >> (L - 1)) < 4) --L;
+    I.L = L;
+
+    // ---- 金字塔 + 各层特征 ----
+    std::vector<Image32f> pyr;
+    buildPyramid(I.templCrop, pyr, I.L);
+    I.lv.assign(I.L, Impl::Level());
+    for (int l = 0; l < I.L; ++l) {
+        I.lv[l].w = pyr[l].w;
+        I.lv[l].h = pyr[l].h;
+    }
+
+    // 第 0 层特征点 -> 旋转中心(质心); 自动对比度时保证特征点数量充足
+    EdgePointSet e0 = cannyPoints(pyr[0], (float)I.P.minContrast, I.P.minEdgeLen);
+    while (mcAuto && e0.size() < 300 && I.P.minContrast > 5.0) {
+        I.P.minContrast = std::max(5.0, I.P.minContrast * 0.6);
+        e0 = cannyPoints(pyr[0], (float)I.P.minContrast, I.P.minEdgeLen);
+    }
+    if (e0.size() < 30) return fail("template contrast too low (few edge points)");
+
+    // ---- 模版侧掩膜金字塔 (惰性构建) + 特征点过滤 ----
+    // min-pool 降采样: 粗层块仅当全部子像素均保留时才保留 (排除区不向粗层泄漏)
+    std::vector<Image8> maskPyr;
+    auto maskAt = [&](int level) -> const Image8& {
+        while ((int)maskPyr.size() <= level) {
+            if (maskPyr.empty()) { maskPyr.push_back(I.tplMask); continue; }
+            const Image8& s = maskPyr.back();
+            Image8 d((s.w + 1) / 2, (s.h + 1) / 2, 0);
+            for (int y = 0; y < d.h; ++y)
+                for (int x = 0; x < d.w; ++x) {
+                    uint8_t v = 255;
+                    if (2 * x < s.w && 2 * y < s.h) {
+                        v = s.at(2 * x, 2 * y);
+                        if (2 * x + 1 < s.w) v = std::min(v, s.at(2 * x + 1, 2 * y));
+                        if (2 * y + 1 < s.h) v = std::min(v, s.at(2 * x, 2 * y + 1));
+                        if (2 * x + 1 < s.w && 2 * y + 1 < s.h) v = std::min(v, s.at(2 * x + 1, 2 * y + 1));
+                    } else {
+                        v = 0;
+                    }
+                    d.data[(size_t)y * d.w + x] = v;
+                }
+            maskPyr.push_back(std::move(d));
+        }
+        return maskPyr[level];
+    };
+    auto filterByMask = [&](EdgePointSet& e, int level) {
+        if (I.tplMask.data.empty()) return;
+        const Image8& mk = maskAt(level);
+        EdgePointSet ef;
+        ef.x.reserve(e.size()); ef.y.reserve(e.size());
+        ef.gx.reserve(e.size()); ef.gy.reserve(e.size()); ef.mag.reserve(e.size());
+        for (size_t i = 0; i < e.size(); ++i) {
+            const int px = e.x[i], py = e.y[i];
+            if (px >= 0 && py >= 0 && px < mk.w && py < mk.h && mk.at(px, py) != 0) {
+                ef.x.push_back(px); ef.y.push_back(py);
+                ef.gx.push_back(e.gx[i]); ef.gy.push_back(e.gy[i]); ef.mag.push_back(e.mag[i]);
+            }
+        }
+        e = std::move(ef);
+    };
+    filterByMask(e0, 0);
+    if (e0.size() < 30) return fail("template contrast too low (few edge points)");
+
+    double cx = 0, cy = 0;
+    for (size_t i = 0; i < e0.size(); ++i) { cx += e0.x[i]; cy += e0.y[i]; }
+    cx /= (double)e0.size(); cy /= (double)e0.size();
+    I.origin0x = cx; I.origin0y = cy;
+
+    // 各层点数上限: L0 上限, 每层 x0.35 递减 (中间层只需可靠排序, 顶层只需粗假设)
+    auto capAt = [&](int l) {
+        int c = (int)(I.P.maxPointsL0 * std::pow(0.35, l));
+        return std::max(40, c);
+    };
+
+    LCG rng(12345);
+    double r0max = 0;
+    for (int l = 0; l < I.L; ++l) {
+        EdgePointSet e = (l == 0) ? std::move(e0) : cannyPoints(pyr[l], (float)I.P.minContrast, I.P.minEdgeLen);
+        filterByMask(e, l);
+        size_t cnt = e.size();
+        if (cnt < 10) return fail("too few edge points at pyramid level");
+
+        // 超上限时: 幅值降序 + 空间最小间距贪心抽样
+        // (只取强点会导致聚集在最显著的内部特征上, 顶层/中间层判别力下降;
+        //  空间分散保证覆盖整个零件含外轮廓, 这是金字塔粗层可靠排序的关键)
+        std::vector<int> idx(cnt);
+        for (size_t i = 0; i < cnt; ++i) idx[i] = (int)i;
+        int cap = capAt(l);
+        if ((int)cnt > cap) {
+            std::sort(idx.begin(), idx.end(), [&](int a, int b) { return e.mag[a] > e.mag[b]; });
+            const double md0 = 1.3 * std::sqrt((double)pyr[l].w * pyr[l].h / (double)cap);
+            const int gw = std::max(1, (int)(pyr[l].w / md0) + 2);
+            const int gh = std::max(1, (int)(pyr[l].h / md0) + 2);
+            std::vector<std::vector<int>> buckets((size_t)gw * gh);
+            std::vector<uint8_t> taken(cnt, 0);
+            std::vector<int> sel;
+            sel.reserve(cap);
+            double md = md0;
+            for (int pass = 0; (int)sel.size() < cap && pass < 4; ++pass, md *= 0.55) {
+                for (int pi : idx) {
+                    if ((int)sel.size() >= cap) break;
+                    if (taken[pi]) continue;
+                    const int gx = std::min(gw - 1, std::max(0, (int)(e.x[pi] / md0)));
+                    const int gy = std::min(gh - 1, std::max(0, (int)(e.y[pi] / md0)));
+                    bool ok = true;
+                    for (int yy = std::max(0, gy - 1); ok && yy <= std::min(gh - 1, gy + 1); ++yy)
+                        for (int xx = std::max(0, gx - 1); ok && xx <= std::min(gw - 1, gx + 1); ++xx)
+                            for (int q : buckets[(size_t)yy * gw + xx]) {
+                                const double ddx = (double)e.x[pi] - e.x[q];
+                                const double ddy = (double)e.y[pi] - e.y[q];
+                                if (ddx * ddx + ddy * ddy < md * md) { ok = false; break; }
+                            }
+                    if (ok) {
+                        taken[pi] = 1;
+                        sel.push_back(pi);
+                        buckets[(size_t)gy * gw + gx].push_back(pi);
+                    }
+                }
+            }
+            idx.swap(sel);
+        }
+        // 相对旋转中心 (本层坐标: level-l 坐标 = level-0 坐标 / 2^l)
+        double sc = std::pow(2.0, l);
+        double oxl = I.origin0x / sc, oyl = I.origin0y / sc;
+        Impl::Level& Lv = I.lv[l];
+        Lv.n = (int)idx.size();
+        Lv.px.resize(Lv.n); Lv.py.resize(Lv.n);
+        Lv.dx.resize(Lv.n); Lv.dy.resize(Lv.n);
+        for (int k = 0; k < Lv.n; ++k) {
+            int i = idx[k];
+            Lv.px[k] = (float)(e.x[i] - oxl);
+            Lv.py[k] = (float)(e.y[i] - oyl);
+            Lv.dx[k] = e.gx[i];
+            Lv.dy[k] = e.gy[i];
+        }
+        // Fisher-Yates 确定性打乱 (统一索引置换, 保持 位置<->方向 配对关系)
+        // -> 贪心评分的点序无空间偏差, 早期终止更有效
+        std::vector<int> ord(Lv.n);
+        for (int k = 0; k < Lv.n; ++k) ord[k] = k;
+        for (int k = Lv.n - 1; k > 0; --k) std::swap(ord[k], ord[rng.next((uint32_t)k + 1)]);
+        std::vector<float> tpx(Lv.n), tpy(Lv.n), tdx(Lv.n), tdy(Lv.n);
+        for (int k = 0; k < Lv.n; ++k) {
+            int j = ord[k];
+            tpx[k] = Lv.px[j]; tpy[k] = Lv.py[j];
+            tdx[k] = Lv.dx[j]; tdy[k] = Lv.dy[j];
+        }
+        Lv.px.swap(tpx); Lv.py.swap(tpy); Lv.dx.swap(tdx); Lv.dy.swap(tdy);
+
+        if (l == 0) {
+            for (int k = 0; k < Lv.n; ++k)
+                r0max = std::max(r0max, std::sqrt((double)Lv.px[k] * Lv.px[k] + (double)Lv.py[k] * Lv.py[k]));
+            for (int k = 0; k < std::min(Lv.n, 20000); ++k)
+                I.debugPts0.emplace_back(Lv.px[k] + (float)oxl, Lv.py[k] + (float)oyl);
+        }
+    }
+    I.diameter = 2.0 * r0max;
+
+    // 顶层特征点过少会降低顶层粗假设可靠性: 逐层递减层数 (每上一层点数约 x0.35)
+    while (I.L > 2 && I.lv[I.L - 1].n < 20) {
+        --I.L;
+        I.lv.resize(I.L);
+    }
+
+    // ---- 角度/缩放步长自动计算 ----
+    // 角度: 顶层允许步长由特征最大旋转位移 <1px 反推: dtheta = atan(2*sqrt(3)/(3*r_top))
+    if (I.P.angleStepDeg <= 0) {
+        double rTop = std::max(4.0, r0max / std::pow(2.0, I.L - 1));
+        double stepTop = rad2deg(std::atan(2.0 * std::sqrt(3.0) / (3.0 * rTop)));
+        if (!I.P.precise) stepTop *= 1.6;   // 快速模式: 更粗的顶层角度步长
+        stepTop = std::min(12.0, std::max(2.0, stepTop));
+        I.step0 = stepTop / std::pow(2.0, I.L - 1);
+    } else {
+        I.step0 = I.P.angleStepDeg;
+    }
+    // 缩放: 第 0 层步长使最外缘特征位移 < 1.5px: ds0 = 1.5/r0 (遂层加倍)
+    if (!I.P.useScale) {
+        I.stepS0 = 1.0;
+    } else if (I.P.scaleStep <= 0) {
+        I.stepS0 = std::min(0.02, std::max(0.002, 1.5 / std::max(r0max, 20.0)));
+    } else {
+        I.stepS0 = I.P.scaleStep;
+    }
+
+    // ---- 区分度分析: 模版图上随机错位位姿的得分分布 -> 建议最小分数 ----
+    // 原理: 错误位姿的得分反映背景/杂乱的相似度噪声水平, minScore 应高于噪声上限
+    {
+        const int topL = I.L - 1;
+        const float sThr = I.P.searchMinContrast > 0 ? (float)I.P.searchMinContrast : 1.5f;
+        GradField tf0, tf;
+        gradientField(pyr[topL], sThr, tf0, false);
+        const int padT = (int)std::ceil(r0max / std::pow(2.0, topL) * 1.1) + 3;
+        padField(tf0, padT, tf);
+        const int W0 = tf.w - 2 * padT, H0 = tf.h - 2 * padT;
+        const double rTop = std::max(4.0, r0max / std::pow(2.0, topL));
+        const double oxT = I.origin0x / std::pow(2.0, topL), oyT = I.origin0y / std::pow(2.0, topL);
+        const int nangT = I.numAngle(topL);
+        LCG nrng(777);
+        RotNN rot;
+        std::vector<float> scores;
+        scores.reserve(240);
+        for (int k = 0; k < 600 && (int)scores.size() < 240; ++k) {
+            const int tx = (int)nrng.next((uint32_t)W0);
+            const int ty = (int)nrng.next((uint32_t)H0);
+            const double ddx = tx - oxT, ddy = ty - oyT;
+            if (ddx * ddx + ddy * ddy < 0.64 * rTop * rTop) continue;  // 排除真实位姿附近
+            const double ang = I.angleAt(topL, (int)nrng.next((uint32_t)nangT));
+            I.buildRotNN(I.lv[topL], deg2rad(ang), 1.0, rot, tf.w);
+            scores.push_back(scoreFullPad(tf, rot, (ty + padT) * tf.w + (tx + padT)));
+        }
+        if (scores.size() >= 50) {
+            std::sort(scores.begin(), scores.end());
+            // 取较低 60% 作为背景噪声分布 (高分尾部是模版自身其他位置的重叠, 非噪声)
+            const size_t n60 = std::max<size_t>(30, (size_t)(scores.size() * 0.6));
+            double mu = 0;
+            for (size_t i = 0; i < n60; ++i) mu += scores[i];
+            mu /= (double)n60;
+            double va = 0;
+            for (size_t i = 0; i < n60; ++i) { const double d = scores[i] - mu; va += d * d; }
+            const double sd = std::sqrt(va / (double)n60);
+            I.rep.noiseMean = mu;
+            I.rep.noiseStd = sd;
+            I.rep.suggestMinScore = std::min(0.60, std::max(0.30, mu + 6.0 * sd + 0.05));
+        } else {
+            I.rep.suggestMinScore = 0.35;
+        }
+    }
+
+    // ---- 鲁棒性自检 (借鉴 shape_based_matching/icp_refined 的退化自匹配选阈值思想) ----
+    // 把模版图合成 3 档退化场景 (离焦模糊 + 暗光降对比), 用最终参数各跑一次自匹配,
+    // 取真值位置上的最低得分。若退化下得分达不到区分度分析的建议阈值, 说明模板
+    // 特征可能过拟合到模板图独有的高光/锐边, 按实际鲁棒水平下调建议 minScore;
+    // 若鲁棒分极低 (<0.40) 且对比度是自动计算的, 降一档 minContrast 重建模板再测。
+    if (p.robustCheck) {
+        const double sig[3] = {1.2, 2.2, 3.2};
+        const float alpha[3] = {0.75f, 0.50f, 0.35f};
+        const double truthX = I.roi.w * 0.5, truthY = I.roi.h * 0.5;
+        const double tol = std::max(8.0, I.diameter * 0.25);
+        double robust = 1.0;
+        for (int k = 0; k < 3; ++k) {
+            Image32f src = toFloat(I.templCrop);
+            Image32f blur;
+            gaussBlur(src, blur, (float)sig[k]);
+            Image8 deg(I.roi.w, I.roi.h);
+            for (size_t i = 0; i < blur.data.size(); ++i) {
+                float v = blur.data[i] * alpha[k];
+                int iv = (int)(v + 0.5f);
+                deg.data[i] = (uint8_t)std::min(255, std::max(0, iv));
+            }
+            MatcherParams fp = I.P;   // 继承角度/缩放搜索设置, 只覆盖自匹配行为参数
+            fp.minScore = 0.12;       // 足够低以捕捉严重退化下的真实得分 (背景噪声≈0.05)
+            fp.maxMatches = 3;
+            fp.maxOverlap = 0.25;
+            const std::vector<MatchResult> rs = find(deg, &fp);
+            double best = 0;
+            for (const MatchResult& r : rs) {
+                const double d = std::sqrt((r.x - truthX) * (r.x - truthX) + (r.y - truthY) * (r.y - truthY));
+                if (d < tol) best = std::max(best, r.score);
+            }
+            robust = std::min(robust, best);
+        }
+        I.rep.robustScore = robust;
+        if (robust > 0 && robust < I.rep.suggestMinScore) {
+            // 下调到鲁棒可达水平, 但不低于噪声上界 (避免阈值落入误检区)
+            const double noiseFloor = I.rep.noiseMean + 4.0 * I.rep.noiseStd + 0.02;
+            const double adj = std::max(std::max(0.30, noiseFloor), robust - 0.02);
+            if (adj < I.rep.suggestMinScore) {
+                I.rep.suggestMinScore = adj;
+                I.rep.minScoreAdjusted = true;
+            }
+        }
+        // 极低鲁棒分 + 自动对比度: 特征可能挤在少数高光边缘 -> 降档重建一次
+        if (robust < 0.40 && mcAuto && I.P.minContrast > 5.0) {
+            MatcherParams p2 = p;
+            p2.minContrast = I.P.minContrast * 0.5;
+            p2.robustCheck = true;
+            return createModel(templ, I.roi, p2, err);
+        }
+    }
+
+    // ---- 自动参数报告 ----
+    I.rep.roi = I.roi;
+    I.rep.levels = I.L;
+    I.rep.topW = pyr[I.L - 1].w;
+    I.rep.topH = pyr[I.L - 1].h;
+    I.rep.diameter = I.diameter;
+    I.rep.angleStep0 = I.step0;
+    I.rep.angleStepTop = I.stepAt(I.L - 1);
+    I.rep.scaleStep0 = I.stepS0;
+    I.rep.minContrast = I.P.minContrast;
+    I.rep.minEdgeLen = I.P.minEdgeLen;
+    I.rep.maxPointsL0 = I.P.maxPointsL0;
+    I.rep.pointsL0 = I.lv[0].n;
+    I.rep.minContrastAuto = mcAuto;
+    I.rep.minEdgeLenAuto = melAuto;
+    return true;
+}
+
+// ---------------- 搜索侧屏蔽区域 (dysm) ----------------
+// 屏蔽区域的梯度场置零: 屏蔽区内的搜索图梯度不参与评分, 与 VM 的"屏蔽区域"语义一致
+// (位姿覆盖屏蔽区的比例越高, 得分越低)。掩膜金字塔用 max-pool 降采样 (任一子像素可搜
+// 索即认为可搜索), 保证屏蔽区不向粗层过度扩张。
+static Image8 maxPool2(const Image8& s) {
+    Image8 d((s.w + 1) / 2, (s.h + 1) / 2, 0);
+    for (int y = 0; y < d.h; ++y)
+        for (int x = 0; x < d.w; ++x) {
+            uint8_t v = 0;
+            const int xs[2] = {2 * x, 2 * x + 1}, ys[2] = {2 * y, 2 * y + 1};
+            for (int yy : ys)
+                for (int xx : xs)
+                    if (xx < s.w && yy < s.h) v = std::max(v, s.at(xx, yy));
+            d.data[(size_t)y * d.w + x] = v;
+        }
+    return d;
+}
+static void applyDysmToFields(const Image8& dysm, std::vector<GradField>& fields,
+                              const std::vector<int>& padOf, int L,
+                              int refW, int refH) {
+    if (dysm.data.empty() || dysm.w != refW || dysm.h != refH) return;  // 尺寸不符 -> 忽略
+    std::vector<Image8> mp;
+    mp.reserve(L);
+    mp.push_back(dysm);
+    for (int l = 1; l < L; ++l) mp.push_back(maxPool2(mp.back()));
+    for (int l = 0; l < L; ++l) {
+        if (l >= (int)fields.size()) break;
+        const Image8& mk = mp[l];
+        GradField& f = fields[l];
+        const int ox = (l >= 1) ? padOf[l] : 0, oy = ox;
+        const int fw = f.w;
+        for (int y = 0; y < mk.h && (y + oy) < f.h; ++y) {
+            float* dxr = &f.dx[(size_t)(y + oy) * fw + ox];
+            float* dyr = &f.dy[(size_t)(y + oy) * fw + ox];
+            const uint8_t* mr = &mk.data[(size_t)y * mk.w];
+            for (int x = 0; x < mk.w; ++x)
+                if (mr[x] == 0) { dxr[x] = 0.f; dyr[x] = 0.f; }
+        }
+    }
+}
+
+void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
+                   const Image8* dysm, PreparedSearch& out) {
+    int Ls = std::max(1, levels);
+    while (Ls > 2 && (std::min(searchImg.w, searchImg.h) >> (Ls - 1)) < 4) --Ls;
+    out.L = Ls;
+    buildPyramid(searchImg, out.pyr, Ls);
+    out.fields.resize(Ls);
+    out.padOf.assign(Ls, 0);
+    for (int l = 0; l < Ls; ++l) {
+        if (l >= 1) {
+            const int pad = (int)std::ceil(maxR0 / std::pow(2.0, l) * 1.1) + 3;
+            gradientFieldPadded(out.pyr[l], searchThr, pad, out.fields[l]);
+            out.padOf[l] = pad;
+        } else {
+            gradientField(out.pyr[0], searchThr, out.fields[0], false);
+        }
+    }
+    if (dysm) applyDysmToFields(*dysm, out.fields, out.padOf, Ls, searchImg.w, searchImg.h);
+}
+
+// ---------------- 搜索匹配 ----------------
+// 搜索行为参数合并: fp 覆盖模板训练参数; angle/scale 范围为 0 时沿用模板训练值
+static MatcherParams mergeFindParams(const MatcherParams& base, double suggestMinScore,
+                                     const MatcherParams* fp) {
+    MatcherParams P = base;
+    if (fp) {
+        // 允许覆盖搜索行为参数
+        P.minScore = fp->minScore; P.maxMatches = fp->maxMatches; P.maxOverlap = fp->maxOverlap;
+        if (fp->angleExtent > 0) { P.angleStart = fp->angleStart; P.angleExtent = fp->angleExtent; }
+        P.scaleStep = fp->scaleStep;
+        if (!fp->useScale) P.useScale = false;
+        else if (fp->scaleMin > 0 && fp->scaleMax > fp->scaleMin) { P.useScale = true; P.scaleMin = fp->scaleMin; P.scaleMax = fp->scaleMax; }
+        P.threads = fp->threads; P.verbose = fp->verbose;
+    }
+    // minScore <= 0 = 自动: 使用创建模版时的区分度分析建议值
+    if (P.minScore <= 0)
+        P.minScore = (suggestMinScore > 0) ? suggestMinScore : 0.35;
+    return P;
+}
+
+std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const MatcherParams* fp,
+                                            const Image8* dysm) const {
+    const Impl& I = *impl_;
+    MatcherParams P = mergeFindParams(I.P, I.rep.suggestMinScore, fp);
+    int Ls = I.L;
+    while (Ls > 2 && (std::min(searchImg.w, searchImg.h) >> (Ls - 1)) < 4) --Ls;
+    if (Ls < I.L) return {};  // 图像过小
+
+    // ---- 搜索图金字塔 + 梯度场 (level>=1 加 pad 零边界, 内核免边界检查; 跨帧复用缓冲) ----
+    std::vector<Image32f>& pyr = I.pyrPool;          // 跨帧复用
+    buildPyramid(searchImg, pyr, Ls);
+    std::vector<GradField>& fields = I.fieldPool;    // 跨帧复用 (clear 保 capacity)
+    if ((int)fields.size() < Ls) fields.resize(Ls);
+    for (int l = 0; l < Ls; ++l) { fields[l].dx.clear(); fields[l].dy.clear(); fields[l].mag.clear(); }
+    std::vector<int> padOf(Ls, 0);
+    // 搜索侧梯度清零阈值: 远低于模版侧 minContrast, 弱光/离焦图像的方向信号仍有效
+    const float searchThr = P.searchMinContrast > 0 ? (float)P.searchMinContrast : 1.5f;
+    const double r0max = I.diameter * 0.5;
+    double _t0 = P.verbose ? nowMs() : 0;
+    for (int l = 0; l < Ls; ++l) {
+        if (l >= 1) {
+            const int pad = (int)std::ceil(r0max / std::pow(2.0, l) * 1.1) + 3;
+            gradientFieldPadded(pyr[l], searchThr, pad, fields[l]);  // 融合 pad 写入, 免整图 memcpy
+            padOf[l] = pad;
+        } else {
+            gradientField(pyr[l], searchThr, fields[l], false);
+        }
+    }
+    if (dysm) applyDysmToFields(*dysm, fields, padOf, Ls, searchImg.w, searchImg.h);
+    (void)0;
+    if (P.verbose) std::printf("[time] fields: %.1f ms\n", nowMs() - _t0);
+    return findCore(fields, padOf, P);
+}
+
+// 在共享 PreparedSearch 上查找 (多模板: 金字塔/梯度场只建一次)
+std::vector<MatchResult> ShapeMatcher::findPrepared(const PreparedSearch& ps, const MatcherParams* fp) const {
+    const Impl& I = *impl_;
+    if (ps.L < I.L || (int)ps.fields.size() < I.L || (int)ps.padOf.size() < I.L) return {};
+    MatcherParams P = mergeFindParams(I.P, I.rep.suggestMinScore, fp);
+    return findCore(ps.fields, ps.padOf, P);
+}
+
+// 核心匹配流程: 顶层穷尽扫描 -> 逐层精化 -> 原图层亚像素 -> 重叠抑制
+std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fields,
+                                                const std::vector<int>& padOf,
+                                                const MatcherParams& P) const {
+    const Impl& I = *impl_;
+    const int nt = P.threads > 0 ? P.threads : std::max(1, (int)std::thread::hardware_concurrency());
+    const int L = I.L, top = L - 1;
+    const float minScore = (float)P.minScore;
+    double _t0 = P.verbose ? nowMs() : 0;
+    // 各层缩放采样网格 (遂层加倍)
+    std::vector<std::vector<double>> sgrid(L);
+    for (int l = 0; l < L; ++l) sgrid[l] = I.scaleGrid(l);
+    const double stepS0 = I.stepS0;
+
+    // ================= 顶层穷尽扫描 (贪心 + checkpoint 均值早停) =================
+    const Impl::Level& mlv = I.lv[top];
+    const GradField& ftop = fields[top];
+    const int padTop = padOf[top];
+    const int W0 = ftop.w - 2 * padTop, H0 = ftop.h - 2 * padTop;  // 未加 pad 的有效尺寸
+    const int nang = I.numAngle(top);
+    const std::vector<double>& scalesTop = sgrid[top];
+    const double stepTop = I.stepAt(top);
+
+    std::vector<std::vector<Cand>>& threadCands = I.candPool;   // 跨帧复用
+    if ((int)threadCands.size() < nt) threadCands.resize(nt);
+    for (auto& tc : threadCands) tc.clear();
+    std::vector<std::vector<float>>& threadAcc = I.accPool;     // 跨帧复用
+    if ((int)threadAcc.size() < nt) threadAcc.resize(nt);
+    _t0 = P.verbose ? nowMs() : 0;
+    const float nTopPts = (float)mlv.n;
+    // ---- 跨帧旋转模型缓存: 顶层 (角度,缩放) 网格逐帧不变, RotNN 只需首次构建,
+    //      后续帧直接复用 (视频流场景省去每帧282次三角函数+点旋转) ----
+    // 缓存键: 字段宽度(padded) + 角度/缩放网格参数 + 顶层点数
+    const int nsc = (int)scalesTop.size();
+    auto bitsOf = [](double v) -> uint64_t { uint64_t b; std::memcpy(&b, &v, sizeof b); return b; };
+    const uint64_t cacheKey = (uint64_t)ftop.w * 2654435761u ^
+                              ((uint64_t)mlv.n << 6) ^
+                              (bitsOf(P.angleStart) << 1) ^
+                              (bitsOf(P.angleExtent) << 2) ^
+                              (bitsOf(P.scaleMin) << 3) ^
+                              (bitsOf(P.scaleMax) << 4) ^
+                              (bitsOf(I.stepS0) << 5) ^
+                              (bitsOf(I.stepAt(top)) << 7) ^
+                              (P.useScale ? 0x8000u : 0u) ^
+                              ((uint64_t)nang << 8) ^ ((uint64_t)nsc << 9);
+    if (I.rotKey != cacheKey || (int)I.rotCacheTop.size() != nang * nsc) {
+        Impl& Im = const_cast<Impl&>(I);
+        Im.rotCacheTop.resize((size_t)nang * nsc);
+        for (int ai = 0; ai < nang; ++ai) {
+            const double ang = I.angleAt(top, ai);
+            for (int si = 0; si < nsc; ++si)
+                I.buildRotNN(mlv, deg2rad(ang), scalesTop[si], Im.rotCacheTop[(size_t)ai * nsc + si], ftop.w);
+        }
+        Im.rotKey = cacheKey;
+    }
+    parallelFor(nang, nt, [&](int ai, int tid) {
+        std::vector<Cand>& out = threadCands[tid];
+        std::vector<float>& acc = threadAcc[tid];
+        const double ang = I.angleAt(top, ai);
+        int si = 0;
+        for (double s : scalesTop) {
+            const RotNN& rot = I.rotCacheTop[(size_t)ai * nsc + si]; ++si;
+            // 行扫累加: 点主序, 一个 (角度,缩放) 组合的全部位置一次算完。
+            // 无早退 (顶层点少且字段驻留 L1, 全量计算仍快于逐位置 gather+早退)
+            scanTopRow(ftop, rot, padTop, W0, H0, acc);
+            // 候选收集: 阈值预乘点数免逐像素除法 + 3x3 局部极大
+            // (同组合内非极大者必然被 1px 内的更高峰在 nmsCands 中抑制或为坡肩,
+            //  提前丢弃减少 nmsCands 输入规模; 多目标由不同角度组合各自出峰)
+            const float thrAcc = minScore * nTopPts;
+            static const bool kSkipCollect = std::getenv("SM_TOP_SKIP_COLLECT") != nullptr;
+            if (!kSkipCollect)
+            for (int ty = 0; ty < H0; ++ty) {
+                const float* row  = &acc[(size_t)ty * W0];
+                const float* rowU = (ty > 0)     ? row - W0 : row;
+                const float* rowD = (ty < H0 - 1) ? row + W0 : row;
+                for (int tx = 0; tx < W0; ++tx) {
+                    const float v = row[tx];
+                    if (v < thrAcc) continue;
+                    const int x0 = std::max(0, tx - 1), x1 = std::min(W0 - 1, tx + 1);
+                    bool isMax = true;
+                    for (int xx = x0; isMax && xx <= x1; ++xx)
+                        isMax = (rowU[xx] <= v) && (row[xx] <= v) && (rowD[xx] <= v) && isMax;
+                    if (!isMax) continue;
+                    const float sc = v / nTopPts;
+                    if (sc >= minScore)
+                        out.push_back(Cand{(float)tx, (float)ty, (float)ang, (float)s, sc});
+                }
+            }
+        }
+    });
+    if (P.verbose) std::printf("[time] top scan: %.1f ms (nang=%d nsc=%d)\n", nowMs() - _t0, nang, (int)scalesTop.size());
+
+    std::vector<Cand> cands;
+    for (auto& tc : threadCands) cands.insert(cands.end(), tc.begin(), tc.end());
+    cands = nmsCands(cands, (float)stepTop, (float)I.scaleStepAt(top), P.maxCandidates);
+    if (P.verbose) {
+        std::printf("[trace] top-level %zu candidates:\n", cands.size());
+        for (const Cand& c : cands)
+            std::printf("[trace]   L%d x=%.1f y=%.1f ang=%.2f s=%.4f sc=%.3f\n", top, c.x, c.y, c.ang, c.scale, c.score);
+    }
+    if (cands.empty()) return {};
+
+    // ================= 逐层向下精化 (level L-2 .. 1) =================
+    // 步长逐层加倍 => 上一层最优格点与真实位姿的偏差 <= 本层 1 步,
+    // 角度/缩放只需 ±1 步 (旧版 ±2 是冗余的), 平移半径 R=3(首次)/2(其余)
+    for (int l = top - 1; l >= 1; --l) {
+        _t0 = P.verbose ? nowMs() : 0;
+        const GradField& f = fields[l];
+        const Impl::Level& lv = I.lv[l];
+        const double stepA = I.stepAt(l);
+        const int R = (l == top - 1) ? 3 : 2;   // 平移搜索半径
+        const int kA = 1;                       // 角度搜索 ±1 步长
+        const int kS = 1;                       // 缩放搜索 ±1 步长
+        const int padL = padOf[l];
+        const int Wl = f.w - 2 * padL, Hl = f.h - 2 * padL;
+        std::vector<int>& rowBaseL = I.rowBasePool;   // 跨帧复用
+        if ((int)rowBaseL.size() < Hl) rowBaseL.resize(Hl);
+        for (int y = 0; y < Hl; ++y) rowBaseL[y] = (y + padL) * f.w + padL;
+
+        std::vector<std::vector<Cand>>& outP = I.candPool;  // 与顶层 threadCands 交替复用 (生命周期不重叠)
+        if ((int)outP.size() < nt) outP.resize(nt);
+        for (auto& o : outP) o.clear();
+        parallelFor((int)cands.size(), nt, [&](int ci, int tid) {
+            const Cand& c = cands[ci];
+            std::vector<Cand>& out = outP[tid];
+            RotNN rot;
+            // 两阶段精化 (评分次数 (2kA+1)(2kS+1)(2R+1)^2 = 441 -> 83):
+            // A: 中心姿态全平移窗口 -> 最优平移; B: 9 姿态在最优平移处 -> 最优姿态;
+            // C: 最优姿态 ±2 平移收尾 (1 步角度/缩放在外缘的位移 <2px, 覆盖充分)
+            const float bx = c.x * 2.f, by = c.y * 2.f;  // 映射到下一层
+            const int cx = (int)bx, cy = (int)by;
+            // Phase A: 中心姿态, (2R+1)^2 平移
+            float aBest = -1.f;
+            int bdx = 0, bdy = 0;
+            {
+                I.buildRotNN(lv, deg2rad((double)c.ang), (double)c.scale, rot, f.w);
+                for (int dy = -R; dy <= R; ++dy) {
+                    const int tyi = cy + dy;
+                    if (tyi < 0 || tyi >= Hl) continue;
+                    const int rb = rowBaseL[tyi];
+                    for (int dx = -R; dx <= R; ++dx) {
+                        const int txi = cx + dx;
+                        if (txi < 0 || txi >= Wl) continue;
+                        bool ab = false;
+                        const float sc = scorePad(f, rot, rb + txi, minScore, &ab);
+                        if (!ab && sc > aBest) { aBest = sc; bdx = dx; bdy = dy; }
+                    }
+                }
+                if (aBest < 0) return;   // 中心位姿即严重低分, 整个候选放弃 (与旧版 minScore 早停一致)
+            }
+            const int btx0 = cx + bdx, bty0 = cy + bdy;
+            // Phase B: 9 姿态在最优平移处
+            float bestScore = -1.f;
+            double bAng = (double)c.ang, bS = (double)c.scale;
+            int txF = btx0, tyF = bty0;   // 最终平移 (Phase C 可能更新)
+            for (int kth = -kA; kth <= kA; ++kth) {
+                const double ang = normAngle((double)c.ang + kth * stepA, P.angleStart, P.angleExtent);
+                for (int ks = -kS; ks <= kS; ++ks) {
+                    const double s = I.clampScale((double)c.scale + ks * I.scaleStepAt(l));
+                    I.buildRotNN(lv, deg2rad(ang), s, rot, f.w);
+                    if (bty0 < 0 || bty0 >= Hl || btx0 < 0 || btx0 >= Wl) continue;
+                    bool ab = false;
+                    const float sc = scorePad(f, rot, rowBaseL[bty0] + btx0, minScore, &ab);
+                    if (!ab && sc > bestScore) { bestScore = sc; bAng = ang; bS = s; }
+                }
+            }
+            if (bestScore < 0) return;
+            // Phase C: 最优姿态 ±2 平移收尾; 姿态未变时与 Phase A 窗口重合, 可跳过
+            if (bAng != (double)c.ang || bS != (double)c.scale) {
+                I.buildRotNN(lv, deg2rad(bAng), bS, rot, f.w);
+                {
+                    float cBest = bestScore;
+                    int cdx = 0, cdy = 0;
+                    for (int dy = -2; dy <= 2; ++dy) {
+                        const int tyi = tyF + dy;
+                        if (tyi < 0 || tyi >= Hl) continue;
+                        const int rb = rowBaseL[tyi];
+                        for (int dx = -2; dx <= 2; ++dx) {
+                            const int txi = txF + dx;
+                            if (txi < 0 || txi >= Wl) continue;
+                            bool ab = false;
+                            const float sc = scorePad(f, rot, rb + txi, minScore, &ab);
+                            if (!ab && sc > cBest) { cBest = sc; cdx = dx; cdy = dy; }
+                        }
+                    }
+                    bestScore = cBest;
+                    txF += cdx; tyF += cdy;
+                }
+            }
+            out.push_back(Cand{(float)(txF), (float)(tyF), (float)bAng, (float)bS, bestScore});
+        });
+        cands.clear();
+        for (auto& o : outP) cands.insert(cands.end(), o.begin(), o.end());
+        // 候选逐层裁减: 顶层判别力有限需保留较多 (16), 越向下判别力越强, 保留越少;
+        // L1 -> L0 前保留 10 (L0 只需 8)。大幅减少 scorePad 调用且不损失真候选。
+        const int depth = top - l;
+        const int keepN = (depth <= 1) ? std::min(P.maxCandidates, 16)
+                        : (depth == 2) ? std::min(P.maxCandidates, 12)
+                                       : std::min(P.maxCandidates, 10);
+        cands = nmsCands(cands, (float)stepA, (float)I.scaleStepAt(l), keepN);
+        if (P.verbose) {
+            std::printf("[time] refine L%d: %.1f ms\n", l, nowMs() - _t0);
+            std::printf("[trace] refined L%d: %zu candidates\n", l, cands.size());
+            for (const Cand& c : cands)
+                std::printf("[trace]   L%d x=%.1f y=%.1f ang=%.2f s=%.4f sc=%.3f\n", l, c.x, c.y, c.ang, c.scale, c.score);
+        }
+        if (cands.empty()) return {};
+    }
+
+    // ================= 原图层 (level 0): 精化 + 亚像素抛物线拟合 =================
+    // 候选数保持 8: 弱梯度图上真实候选的 L1 排名可能靠后, 截断会导致丢目标
+    if ((int)cands.size() > 8) cands.resize(8);
+    _t0 = P.verbose ? nowMs() : 0;
+    const GradField& f0 = fields[0];
+    const Impl::Level& lv0 = I.lv[0];
+    const double stepA0 = I.stepAt(0);
+    const int nInt0 = std::min(lv0.n, 600);  // 整数粗定位用采样子集 (点序已打乱, 统计等价)
+    const int nSub0 = std::min(lv0.n, 1200); // 亚像素评分点数 (1200 点均值估计已足够稳定)
+    std::vector<std::vector<Cand>>& outP = I.candPool;  // 与精化层交替复用
+    if ((int)outP.size() < nt) outP.resize(nt);
+    for (auto& o : outP) o.clear();
+    parallelFor((int)cands.size(), nt, [&](int ci, int tid) {
+        const Cand& c = cands[ci];
+        std::vector<Cand>& out = outP[tid];
+        // ---- 1) 整数位姿粗定位 (两阶段: 先平移后姿态, 评分次数 225 -> 59) ----
+        // 步长约定保证上层最优格点与本层真实峰的偏差 <= 1 步; 1 步角度/缩放在
+        // 模型最外缘 (r0max) 造成的特征位移 < 2px, 因此中心姿态下的最优平移
+        // 与最优姿态下的最优平移相差 <= 2px, 分阶段枚举不丢真峰 (回归已验证)。
+        float bestScore = -1.f;
+        const float bx = c.x * 2.f, by = c.y * 2.f;   // L1 候选映射到 L0
+        const int tx0 = (int)bx, ty0 = (int)by;
+        int btx = tx0, bty = ty0;
+        RotNN rot;
+        // Phase A: 中心姿态, 5x5 平移 -> 最优平移
+        I.buildRotNN(lv0, deg2rad((double)c.ang), (double)c.scale, rot, f0.w, nInt0);
+        {
+            float aBest = -1.f;
+            int bdx = 0, bdy = 0;
+            for (int dy = -2; dy <= 2; ++dy)
+                for (int dx = -2; dx <= 2; ++dx) {
+                    bool ab = false;
+                    const float sc = scoreSafe(f0, rot, tx0 + dx, ty0 + dy, minScore, &ab);
+                    if (!ab && sc > aBest) { aBest = sc; bdx = dx; bdy = dy; }
+                }
+            if (aBest < 0) return;
+            btx = tx0 + bdx; bty = ty0 + bdy;
+        }
+        // Phase B: 9 姿态 (角度/缩放 ±1 步) 在最优平移处 -> 最优姿态
+        double bAng = (double)c.ang, bS = (double)c.scale;
+        for (int kth = -1; kth <= 1; ++kth) {
+            const double ang = normAngle((double)c.ang + kth * stepA0, P.angleStart, P.angleExtent);
+            for (int ks = -1; ks <= 1; ++ks) {
+                const double s = I.clampScale((double)c.scale + ks * stepS0);
+                I.buildRotNN(lv0, deg2rad(ang), s, rot, f0.w, nInt0);
+                bool ab = false;
+                const float sc = scoreSafe(f0, rot, btx, bty, minScore, &ab);
+                if (!ab && sc > bestScore) { bestScore = sc; bAng = ang; bS = s; }
+            }
+        }
+        if (bestScore < 0) return;
+        // Phase C: 最优姿态下 ±2 平移精修; 姿态未变时与 Phase A 窗口重合, 可跳过
+        if (bAng != (double)c.ang || bS != (double)c.scale) {
+            I.buildRotNN(lv0, deg2rad(bAng), bS, rot, f0.w, nInt0);
+            {
+                float cBest = bestScore;
+                int cdx = 0, cdy = 0;
+                for (int dy = -2; dy <= 2; ++dy)
+                    for (int dx = -2; dx <= 2; ++dx) {
+                        bool ab = false;
+                        const float sc = scoreSafe(f0, rot, btx + dx, bty + dy, minScore, &ab);
+                        if (!ab && sc > cBest) { cBest = sc; cdx = dx; cdy = dy; }
+                    }
+                bestScore = cBest;
+                btx += cdx; bty += cdy;
+            }
+        }
+        const Cand best = Cand{(float)btx, (float)bty, (float)bAng, (float)bS, bestScore};
+        // ---- 2) 双线性评分 + 抛物线亚像素 ----
+        const double th = deg2rad((double)best.ang);
+        const double sc0 = (double)best.scale;
+        RotF rf;
+        I.buildRotF(lv0, th, sc0, rf, nSub0);
+        float S0 = scoreBilinear(f0, rf, best.x, best.y);
+        // x / y
+        float Sxp = scoreBilinear(f0, rf, best.x + 1.f, best.y);
+        float Sxm = scoreBilinear(f0, rf, best.x - 1.f, best.y);
+        float Syp = scoreBilinear(f0, rf, best.x, best.y + 1.f);
+        float Sym = scoreBilinear(f0, rf, best.x, best.y - 1.f);
+        double dxs = parabolaOffset(Sxm, S0, Sxp, 1.0, 0.9);
+        double dys = parabolaOffset(Sym, S0, Syp, 1.0, 0.9);
+        // 角度
+        double stepRad = deg2rad(stepA0);
+        RotF rfAp, rfAm;
+        I.buildRotF(lv0, th + stepRad, sc0, rfAp, nSub0);
+        I.buildRotF(lv0, th - stepRad, sc0, rfAm, nSub0);
+        float SAp = scoreBilinear(f0, rfAp, best.x, best.y);
+        float SAm = scoreBilinear(f0, rfAm, best.x, best.y);
+        double dang = parabolaOffset(SAm, S0, SAp, stepA0, stepA0);
+        // 缩放
+        double dangS = 0;
+        if (P.useScale) {
+            RotF rfSp, rfSm;
+            I.buildRotF(lv0, th, std::max(P.scaleMin, sc0 - stepS0), rfSm, nSub0);
+            I.buildRotF(lv0, th, std::min(P.scaleMax, sc0 + stepS0), rfSp, nSub0);
+            float SSp = scoreBilinear(f0, rfSp, best.x, best.y);
+            float SS0 = S0;  // (rf, best.x, best.y) 与上方 S0 同一位姿, 直接复用
+            float SSmm = scoreBilinear(f0, rfSm, best.x, best.y);
+            dangS = parabolaOffset(SSmm, SS0, SSp, stepS0, stepS0);
+        }
+        double fx = (double)best.x + dxs;
+        double fy = (double)best.y + dys;
+        double fAng = normAngle((double)best.ang + dang, P.angleStart, P.angleExtent);
+        double fS = std::min(P.scaleMax, std::max(P.scaleMin, sc0 + dangS));
+        // ---- 3) 最终亚像素得分 ----
+        RotF rfFinal;
+        I.buildRotF(lv0, deg2rad(fAng), fS, rfFinal, nSub0);
+        float fScore = scoreBilinear(f0, rfFinal, (float)fx, (float)fy);
+        if (fScore < S0) { fScore = S0; }  // 抛物线不应劣化; 保守取优
+        out.push_back(Cand{(float)fx, (float)fy, (float)fAng, (float)fS, fScore});
+    });
+    cands.clear();
+    for (auto& o : outP) cands.insert(cands.end(), o.begin(), o.end());
+    if (P.verbose) std::printf("[time] level0: %.1f ms (cands=%zu)\n", nowMs() - _t0, cands.size());
+
+    // ================= 最终重叠抑制 + 排序输出 =================
+    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score > b.score;
+        if (a.x != b.x) return a.x < b.x;
+        return a.y < b.y;
+    });
+    std::vector<Cand> kept;
+    const double dThr = P.maxOverlap * I.diameter;
+    for (const Cand& c : cands) {
+        if (c.score < minScore) continue;
+        bool dup = false;
+        for (const Cand& k : kept) {
+            double dx = (double)c.x - k.x, dy = (double)c.y - k.y;
+            if (std::sqrt(dx * dx + dy * dy) < dThr && angDiffDeg(c.ang, k.ang) < 15.0) {
+                dup = true; break;
+            }
+        }
+        if (!dup) kept.push_back(c);
+        if ((int)kept.size() >= P.maxMatches) break;
+    }
+
+    // 位姿 -> MatchResult (x,y = ROI 中心; ox,oy = 旋转中心)
+    std::vector<MatchResult> results;
+    const double ccx = I.roi.w * 0.5, ccy = I.roi.h * 0.5;  // ROI 中心 (裁剪坐标)
+    for (const Cand& c : kept) {
+        MatchResult m;
+        m.angleDeg = normAngle((double)c.ang, -180.0, 360.0);
+        if (m.angleDeg >= 180.0) m.angleDeg -= 360.0;
+        m.scale = c.scale;
+        m.score = c.score;
+        m.ox = c.x; m.oy = c.y;
+        double cs = std::cos(deg2rad(m.angleDeg)) * m.scale;
+        double sn = std::sin(deg2rad(m.angleDeg)) * m.scale;
+        m.x = m.ox + cs * (ccx - I.origin0x) - sn * (ccy - I.origin0y);
+        m.y = m.oy + sn * (ccx - I.origin0x) + cs * (ccy - I.origin0y);
+        results.push_back(m);
+    }
+    return results;
+}
+
+// ---------------- 调试探针: 指定位姿在指定层的完整得分 ----------------
+double ShapeMatcher::debugScore(const Image8& searchImg, double x, double y, double angleDeg,
+                                double scale, int level, bool verbose) const {
+    const Impl& I = *impl_;
+    const int L = I.L;
+    if (level >= L) return -1;
+    int Ls = L;
+    while (Ls > 2 && (std::min(searchImg.w, searchImg.h) >> (Ls - 1)) < 4) --Ls;
+    std::vector<Image32f> pyr;
+    buildPyramid(searchImg, pyr, Ls);
+    const double r0max = I.diameter * 0.5;
+    const float searchThr = I.P.searchMinContrast > 0 ? (float)I.P.searchMinContrast : 1.5f;
+    const int lq = (level < 0) ? L - 1 : level;
+    std::vector<double> scores(L, -1.0);
+    for (int l = 0; l <= lq; ++l) {
+        GradField f0, f;
+        gradientField(pyr[l], searchThr, f0, false);
+        int pad = 0;
+        if (l >= 1) {
+            pad = (int)std::ceil(r0max / std::pow(2.0, l) * 1.1) + 3;
+            padField(f0, pad, f);
+        } else {
+            f = std::move(f0);
+        }
+        const double sc = std::pow(2.0, l);
+        const double lx = x / sc, ly = y / sc;
+        RotNN rot;
+        I.buildRotNN(I.lv[l], deg2rad(angleDeg), scale, rot, f.w);
+        double v;
+        if (l >= 1) {
+            const int tx = (int)std::lround(lx), ty = (int)std::lround(ly);
+            v = scoreFullPad(f, rot, (ty + pad) * f.w + (tx + pad));
+        } else {
+            // L0 无 pad: 手动全量评分 (带边界检查, 不早停)
+            const int tx = (int)std::lround(lx), ty = (int)std::lround(ly);
+            float sum = 0.f;
+            for (int i = 0; i < rot.n; ++i) {
+                const int xx = tx + rot.ix[i], yy = ty + rot.iy[i];
+                if ((unsigned)xx < (unsigned)f.w && (unsigned)yy < (unsigned)f.h) {
+                    const size_t k = (size_t)yy * f.w + xx;
+                    const float d = rot.dx[i] * f.dx[k] + rot.dy[i] * f.dy[k];
+                    if (d > 0.f) sum += d;
+                }
+            }
+            v = sum / (float)rot.n;
+        }
+        scores[l] = v;
+        if (verbose)
+            std::printf("  [dbg] L%d pose=(%.1f,%.1f,%.2fdeg,s=%.3f) -> score=%.4f (n=%d)\n",
+                        l, lx, ly, angleDeg, scale, v, rot.n);
+    }
+    return scores[lq];
+}
+
+// ---------------- 回投 NCC 验证 ----------------
+// 仅在零件掩膜内计算 NCC (排除模版背景像素, 背景在搜索图中可能完全不同)
+double ShapeMatcher::verifyNCC(const Image8& searchImg, const MatchResult& m) const {
+    const Impl& I = *impl_;
+    const int rw = I.roi.w, rh = I.roi.h;
+    if (I.partMaskF.empty()) {
+        // 惰性构建零件掩膜: 暗色零件类 (与 autoPartRoi 的领域假设一致)
+        Impl* Im = const_cast<Impl*>(&I);
+        int thr = otsuThreshold(I.templCrop);
+        Im->partMaskF.assign((size_t)rw * rh, 0.f);
+        for (int i = 0; i < rw * rh; ++i)
+            Im->partMaskF[i] = ((int)I.templCrop.data[i] < thr &&
+                                (I.tplMask.data.empty() || I.tplMask.data[i] != 0)) ? 1.f : 0.f;
+    }
+    Aff2 A = makeRigid(deg2rad(m.angleDeg), m.scale, I.origin0x, I.origin0y, m.ox, m.oy);
+    Aff2 Ainv = A.inverse();
+    // ROI 四角变换后的包围盒
+    double xs[4] = {0, (double)rw - 1, 0, (double)rw - 1};
+    double ys[4] = {0, 0, (double)rh - 1, (double)rh - 1};
+    double minX = 1e18, minY = 1e18, maxX = -1e18, maxY = -1e18;
+    for (int i = 0; i < 4; ++i) {
+        double X, Y; A.apply(xs[i], ys[i], X, Y);
+        minX = std::min(minX, X); maxX = std::max(maxX, X);
+        minY = std::min(minY, Y); maxY = std::max(maxY, Y);
+    }
+    int x0 = std::max(0, (int)std::floor(minX) - 1), y0 = std::max(0, (int)std::floor(minY) - 1);
+    int x1 = std::min(searchImg.w - 1, (int)std::ceil(maxX) + 1);
+    int y1 = std::min(searchImg.h - 1, (int)std::ceil(maxY) + 1);
+    if (x1 <= x0 || y1 <= y0) return -2;
+
+    double n = 0, sA = 0, sB = 0, sAA = 0, sBB = 0, sAB = 0;
+    const int rwM = rw - 1, rhM = rh - 1;
+    for (int y = y0; y <= y1; ++y) {
+        for (int x = x0; x <= x1; ++x) {
+            double sx, sy;
+            Ainv.apply((double)x, (double)y, sx, sy);
+            if (sx < 0 || sy < 0 || sx > rwM || sy > rhM) continue;
+            size_t midx = (size_t)((int)sy) * rw + (int)sx;
+            if (I.partMaskF[midx] < 0.5f) continue;  // 仅零件像素参与
+            float tv = bilinear(I.templCropF.data, rw, rh, (float)sx, (float)sy);
+            float sv = (float)searchImg.at(x, y);
+            n += 1; sA += tv; sB += sv; sAA += tv * tv; sBB += sv * sv; sAB += tv * sv;
+        }
+    }
+    if (n < 100) return -2;
+    double cov = sAB - sA * sB / n;
+    double vA = sAA - sA * sA / n, vB = sBB - sB * sB / n;
+    if (vA <= 1e-9 || vB <= 1e-9) return -2;
+    return cov / std::sqrt(vA * vB);
+}
+
+// ---------------- 访问器 ----------------
+const AutoParamReport& ShapeMatcher::autoReport() const { return impl_->rep; }
+const Rect& ShapeMatcher::modelRoi() const { return impl_->roi; }
+double ShapeMatcher::rotationOriginX() const { return impl_->origin0x; }
+double ShapeMatcher::rotationOriginY() const { return impl_->origin0y; }
+int ShapeMatcher::numLevels() const { return impl_->L; }
+double ShapeMatcher::angleStep0() const { return impl_->step0; }
+double ShapeMatcher::modelDiameter() const { return impl_->diameter; }
+const Image8& ShapeMatcher::templateImage() const { return impl_->templCrop; }
+std::vector<std::pair<float, float>> ShapeMatcher::levelPoints(int level) const {
+    if (level < 0 || level >= (int)impl_->lv.size()) return {};
+    const Impl::Level& lv = impl_->lv[level];
+    double sc = std::pow(2.0, level);
+    double oxl = impl_->origin0x / sc, oyl = impl_->origin0y / sc;
+    std::vector<std::pair<float, float>> out(lv.n);
+    for (int i = 0; i < lv.n; ++i)
+        out[i] = {(float)(lv.px[i] + oxl), (float)(lv.py[i] + oyl)};
+    return out;
+}
+
+void ShapeMatcher::modelPoints0(std::vector<float>& px, std::vector<float>& py,
+                                std::vector<float>& dx, std::vector<float>& dy) const {
+    if (impl_->lv.empty()) return;
+    const Impl::Level& lv = impl_->lv[0];
+    px.resize(lv.n); py.resize(lv.n); dx.resize(lv.n); dy.resize(lv.n);
+    for (int i = 0; i < lv.n; ++i) {
+        px[i] = lv.px[i] + (float)impl_->origin0x;
+        py[i] = lv.py[i] + (float)impl_->origin0y;
+        dx[i] = lv.dx[i];
+        dy[i] = lv.dy[i];
+    }
+}
+
+}  // namespace sm
