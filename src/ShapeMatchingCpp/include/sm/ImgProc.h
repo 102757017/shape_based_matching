@@ -5,6 +5,10 @@
 // ============================================================================
 #pragma once
 #include "Image.h"
+#include <condition_variable>
+#include <cstdint>
+#include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <thread>
@@ -90,7 +94,84 @@ struct Aff2 {
 };
 Aff2 makeRigid(double thetaRad, double s, double ox, double oy, double tx, double ty);
 
-// 简易并行 for (std::thread 分段), f(i, tid)
+// 可复用并行 for: worker 线程按调用线程 thread_local 常驻, 避免每次调用
+// 新建/销毁 N 个 std::thread (一帧内 parallelFor 调用十余次, 创建开销累积明显)。
+// 每个调用线程拥有独立池 => 不同句柄在不同线程并发调用时互不干扰,
+// 与"同一句柄不支持并发、不同句柄可并发"的线程约定一致。
+// 实现要点: 用 epoch 版本号区分批次, done_ 在每批开始前清零, 仅 id<nt 的 worker
+// 参与本批并计入 done_; 任务体在锁内按值复制到 std::function, 生命周期覆盖整批。
+class ParallelPool {
+public:
+    static ParallelPool& instance() {
+        static thread_local ParallelPool pool;
+        return pool;
+    }
+    ~ParallelPool() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        cv_start_.notify_all();
+        for (std::thread& th : workers_) if (th.joinable()) th.join();
+    }
+    ParallelPool(const ParallelPool&) = delete;
+    ParallelPool& operator=(const ParallelPool&) = delete;
+
+    template <class F>
+    void dispatch(int n, int nt, F&& f) {
+        std::function<void(int)> body = [&](int t) {
+            for (int i = t; i < n; i += nt) f(i, t);
+        };
+        ensureWorkers(std::max(0, nt - 1));
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            fn_ = body;          // 按值复制, worker 持有独立副本
+            nt_ = nt;
+            done_ = 0;
+            ++epoch_;
+        }
+        cv_start_.notify_all();
+        body(0);  // 调用线程自身承担 t=0 分片，与旧 parallelFor 行为一致
+        std::unique_lock<std::mutex> lk(mu_);
+        cv_done_.wait(lk, [&] { return done_ >= nt - 1; });
+    }
+
+private:
+    ParallelPool() = default;
+
+    void ensureWorkers(int count) {
+        std::lock_guard<std::mutex> lk(mu_);
+        while ((int)workers_.size() < count) {
+            const int id = (int)workers_.size() + 1;
+            const uint64_t startEpoch = epoch_;  // 新建 worker 从当前批次起算, 不执行旧任务
+            workers_.emplace_back([this, id, startEpoch]() { workerLoop(id, startEpoch); });
+        }
+    }
+    void workerLoop(int id, uint64_t seen) {
+        for (;;) {
+            std::unique_lock<std::mutex> lk(mu_);
+            cv_start_.wait(lk, [&] { return stop_ || epoch_ != seen; });
+            if (stop_) return;
+            seen = epoch_;
+            std::function<void(int)> fn = fn_;  // 锁内复制，避免悬垂
+            const int nt = nt_;
+            lk.unlock();
+            if (id < nt) fn(id);                // id>=nt 的 worker 本轮闲置
+            lk.lock();
+            if (id < nt && ++done_ >= nt - 1) cv_done_.notify_one();
+        }
+    }
+
+    std::vector<std::thread> workers_;
+    std::mutex mu_;
+    std::condition_variable cv_start_, cv_done_;
+    std::function<void(int)> fn_;
+    int nt_ = 1, done_ = 0;
+    uint64_t epoch_ = 0;
+    bool stop_ = false;
+};
+
+// 并行 for: f(i, tid)，worker 池按调用线程复用。
 template <class F>
 inline void parallelFor(int n, int nthreads, F&& f) {
     if (n <= 0) return;
@@ -98,15 +179,7 @@ inline void parallelFor(int n, int nthreads, F&& f) {
         for (int i = 0; i < n; ++i) f(i, 0);
         return;
     }
-    int nt = std::min(nthreads, n);
-    std::vector<std::thread> ths;
-    ths.reserve(nt);
-    for (int t = 0; t < nt; ++t) {
-        ths.emplace_back([&f, n, nt, t]() {
-            for (int i = t; i < n; i += nt) f(i, t);
-        });
-    }
-    for (auto& th : ths) th.join();
+    ParallelPool::instance().dispatch(n, std::min(nthreads, n), f);
 }
 
 // ---------------- 计时 ----------------

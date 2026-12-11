@@ -6,16 +6,12 @@
 #define _USE_MATH_DEFINES
 #endif
 #include "sm/ImgProc.h"
+#include "sm/x86_compat.h"
 #include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstring>
 #include <thread>
-
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#define IP_X86 1
-#endif
 
 namespace sm {
 
@@ -98,33 +94,31 @@ void pyramidDown(const Image32f& src, Image32f& dst) {
     // 5-tap 二项式核 [1,4,6,4,1]/16 (与 OpenCV pyrDown 一致)
     static const float k5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
     const int w2 = (w + 1) / 2, h2 = (h + 1) / 2;
-    // 中间缓冲按线程复用 (同尺寸连续调用避免每帧堆分配)
-    static thread_local Image32f tmpReuse;
-    if (tmpReuse.w != w || tmpReuse.h != h) tmpReuse = Image32f(w, h);
-    Image32f& tmp = tmpReuse;
-    for (int y = 0; y < h; ++y) {
-        const float* row = &src.data[(size_t)y * w];
-        float* trow = &tmp.data[(size_t)y * w];
-        for (int x = 0; x < w; ++x) {
-            float acc = 0.f;
-            for (int i = -2; i <= 2; ++i) {
-                int xx = std::min(w - 1, std::max(0, x + i));
-                acc += k5[i + 2] * row[xx];
-            }
-            trow[x] = acc;
-        }
-    }
     dst.w = w2; dst.h = h2;
-    dst.data.assign((size_t)w2 * h2, 0.f);
-    for (int y = 0; y < h2; ++y) {
-        int sy = std::min(h - 1, 2 * y);
-        const float* srow = &tmp.data[(size_t)sy * w];
-        float* drow = &dst.data[(size_t)y * w2];
-        for (int x = 0; x < w2; ++x) {
-            int sx = std::min(w - 1, 2 * x);
-            drow[x] = srow[sx];
+    dst.data.resize((size_t)w2 * h2);
+    // 原实现先对整图每行做水平 5-tap 写入临时缓冲、再隔行隔列抽样,
+    // 75% 的平滑结果被丢弃。这里直接只算抽样命中的 (sy=2y, sx=2x) 像素,
+    // 内层次序 i=-2..2 不变 => 命中像素逐位一致, 省 4 倍卷积 + 整个 tmp 缓冲。
+    // 各行独立 => 按行块并行; 小图(顶层 h2 仅数十行)线程创建开销大于收益, 退回串行。
+    const int nth = (h2 >= 64) ? std::min(h2, std::max(1, (int)std::thread::hardware_concurrency())) : 1;
+    parallelFor(nth, nth, [&](int tid, int) {
+        const int chunk = (h2 + nth - 1) / nth;
+        const int y0 = std::min(h2, tid * chunk), y1 = std::min(h2, y0 + chunk);
+        for (int y = y0; y < y1; ++y) {
+            const int sy = std::min(h - 1, 2 * y);
+            const float* srow = &src.data[(size_t)sy * w];
+            float* drow = &dst.data[(size_t)y * w2];
+            for (int x = 0; x < w2; ++x) {
+                const int sx = std::min(w - 1, 2 * x);
+                float acc = 0.f;
+                for (int i = -2; i <= 2; ++i) {
+                    const int xx = std::min(w - 1, std::max(0, sx + i));
+                    acc += k5[i + 2] * srow[xx];
+                }
+                drow[x] = acc;
+            }
         }
-    }
+    });
 }
 
 void buildPyramid(const Image8& base, std::vector<Image32f>& pyr, int levels) {
@@ -167,13 +161,9 @@ void smoothedGradients(const Image32f& img, Image32f& gx, Image32f& gy) {
 
 // ---------------- AVX2 梯度场内核 (运行时检测, 与标量结果数值一致到 ~1e-6) ----------------
 #if defined(IP_X86)
-__attribute__((target("avx2,fma")))
-static bool ipHasAVX2() {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-}
+static bool ipHasAVX2() { return detail::cpuHasAVX2FMA(); }
 // 水平 5-tap 二项式 (行内连续, 8 像素/迭代)
-__attribute__((target("avx2,fma")))
+SM_TARGET_AVX2
 static void gauss5H(const float* __restrict row, float* __restrict trow, int w, const float* k5) {
     const __m256 k0 = _mm256_set1_ps(k5[0]), k1 = _mm256_set1_ps(k5[1]), k2 = _mm256_set1_ps(k5[2]);
     const __m256 k3 = _mm256_set1_ps(k5[3]), k4 = _mm256_set1_ps(k5[4]);
@@ -200,7 +190,7 @@ static void gauss5H(const float* __restrict row, float* __restrict trow, int w, 
     }
 }
 // Sobel/4 + 单位方向归一化 (rsqrt + 1 次牛顿迭代), 直接写入 padded 字段
-__attribute__((target("avx2,fma")))
+SM_TARGET_AVX2
 static void sobelNormRowAVX2(const float* __restrict r0, const float* __restrict r1,
                              const float* __restrict r2, float* __restrict dxr, float* __restrict dyr,
                              int w, float thr2) {

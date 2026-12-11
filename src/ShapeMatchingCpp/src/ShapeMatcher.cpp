@@ -7,16 +7,12 @@
 //  3) 多目标: 候选 NMS + 最大重叠率抑制
 // ============================================================================
 #include "sm/ShapeMatcher.h"
+#include "sm/x86_compat.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#define SM_X86 1
-#endif
 
 namespace sm {
 
@@ -167,7 +163,7 @@ static inline float abortMargin(int c) {
 // ---------------- AVX2 辅助 (需在使用前定义) ----------------
 #ifdef SM_X86
 // 标准 SSE3 水平求和: v=[a,b,c,d] -> a+b+c+d
-__attribute__((target("sse3")))
+SM_TARGET_SSE3
 static inline float hsum128(__m128 v) {
     __m128 shuf = _mm_movehdup_ps(v);        // [b,b,d,d]
     __m128 sums = _mm_add_ps(v, shuf);       // [a+b, *, c+d, *]
@@ -175,17 +171,13 @@ static inline float hsum128(__m128 v) {
     sums        = _mm_add_ss(sums, shuf);    // (a+b)+(c+d)
     return _mm_cvtss_f32(sums);
 }
-static inline bool cpuHasAVX2FMA() {
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma");
-}
 #endif
 
 // 带边界检查版 (原图层整数粗定位用, 字段未加 pad)
 // AVX2: clamp+mask gather —— 越界索引 clamp 到合法域后用比较掩码将贡献置零,
 // 分数语义与标量版完全一致 (越界点按 0 分计入分母 n)。
 #ifdef SM_X86
-__attribute__((target("avx2,fma")))
+SM_TARGET_AVX2
 static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, int ty, float ref, bool* aborted) {
     const int n = m.n;
     const int32_t* __restrict off = m.off.data();
@@ -229,7 +221,7 @@ static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, in
 #endif
 static inline float scoreSafe(const GradField& g, const RotNN& m, int tx, int ty, float ref, bool* aborted) {
 #ifdef SM_X86
-    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && cpuHasAVX2FMA();
+    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && detail::cpuHasAVX2FMA();
     if (kAVX2) return scoreSafeAVX2(g, m, tx, ty, ref, aborted);
 #endif
     const int n = m.n;
@@ -299,7 +291,7 @@ static inline float scoreFullPad(const GradField& g, const RotNN& m, int base) {
 
 #ifdef SM_X86
 // AVX2 gather + FMA 版 scorePad: 8 点/迭代, 运行时 CPU 检测后启用
-__attribute__((target("avx2,fma")))
+SM_TARGET_AVX2
 static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
     const int n = m.n;
     const int32_t* __restrict off = m.off.data();
@@ -336,7 +328,7 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
 // 分发: 优先 AVX2, 否则标量 (环境变量 SM_NO_AVX2=1 可强制标量, 用于 A/B 验证)
 static float scorePad(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
 #ifdef SM_X86
-    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && cpuHasAVX2FMA();
+    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && detail::cpuHasAVX2FMA();
     if (kAVX2) return scorePadAVX2(g, m, base, ref, aborted);
 #endif
     return scorePadScalar(g, m, base, ref, aborted);
@@ -354,7 +346,7 @@ static float scorePad(const GradField& g, const RotNN& m, int base, float ref, b
 //   (ty+padTop+iy) in [padTop-rTop, padTop+H0-1+rTop] 恒在 [0, g.h) 内,
 //   列同理 -> 免边界检查。调用方必须维持该 pad 约定 (find() 中已满足)。
 #if defined(SM_X86)
-__attribute__((target("avx2,fma")))
+SM_TARGET_AVX2
 static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
                            int W0, int H0, std::vector<float>& acc) {
     const int Wp = g.w;
@@ -424,7 +416,7 @@ static void scanTopRowScalar(const GradField& g, const RotNN& m, int padTop,
 static void scanTopRow(const GradField& g, const RotNN& m, int padTop,
                        int W0, int H0, std::vector<float>& acc) {
 #ifdef SM_X86
-    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && cpuHasAVX2FMA();
+    static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && detail::cpuHasAVX2FMA();
     if (kAVX2) return scanTopRowAVX2(g, m, padTop, W0, H0, acc);
 #endif
     return scanTopRowScalar(g, m, padTop, W0, H0, acc);
@@ -444,6 +436,8 @@ static void padField(const GradField& in, int pad, GradField& out) {
 }
 
 // 双线性评分 (原图层亚像素)
+// 注: 曾试过 AVX2 gather 版 (8 点/批), 结果逐位一致但耗时无改善甚至略慢——
+// 模型点随机分布使 gather 延迟主导, 且此阶段仅占全帧 ~10%, 故保留标量版。
 static float scoreBilinear(const GradField& g, const RotF& m, float tx, float ty) {
     const int n = m.n;
     const float* __restrict px = m.px.data();
