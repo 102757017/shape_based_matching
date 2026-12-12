@@ -140,7 +140,10 @@ void prepareSearch(const Image8& searchImg, int levels, double maxR0, float sear
 // 匹配期搜索侧最小对比度自动推导 (ADR-0003): 对搜索图第 0 层做 σ=1 平滑梯度幅值
 // 统计, 取低分位数 P40 乘系数 1.5, 夹在 [1.0, 4.0]。噪声大的图分位数高 -> 自动抬高,
 // 弱光图分位数低 -> 自动降低。直方图计数避免每帧对百万像素全排序的开销。
-float inferSearchMinContrast(const Image8& searchImg);
+// tplMinContrast > 0 时额外用模板自身最小对比度的 20% 封顶 (下限 P40×0.8 兑底):
+// 弱对比度目标 (浮雕/水印) 的场景边缘不可能强过模板对应边缘, 阈值远超模板下限
+// 会把目标本体清零。多模板时传参与模板中最小的 minContrast。
+float inferSearchMinContrast(const Image8& searchImg, double tplMinContrast = 0.0);
 
 // ---------------- 匹配器 ----------------
 class ShapeMatcher {

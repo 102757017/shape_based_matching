@@ -122,9 +122,16 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
         Lmax = std::max(Lmax, e->sm->numLevels());
         maxR0 = std::max(maxR0, e->diameter * 0.5);
     }
+    // 参与模板中最小的模板侧最小对比度: 搜索阈值推导的封顶用 (弱对比度目标保护,
+    // 见 inferSearchMinContrast); 0 = 无可用值 (不封顶)
+    double tplMinContrast = 0;
+    for (const Entry* e : sel) {
+        const double mc = e->sm->autoReport().minContrast;
+        if (mc > 0 && (tplMinContrast <= 0 || mc < tplMinContrast)) tplMinContrast = mc;
+    }
     const float searchThr = (MP.searchMinContrast > 0)
                                 ? (float)MP.searchMinContrast
-                                : inferSearchMinContrast(search);
+                                : inferSearchMinContrast(search, tplMinContrast);
     PreparedSearch ps;
     // dysm 两种语义: 屏蔽区域 (默认) 进梯度场; 搜索区域不屏蔽梯度, 只限制结果位置
     prepareSearch(search, Lmax, maxR0, searchThr, (dysm && !MP.dysmAsRegion) ? dysm : nullptr, ps);

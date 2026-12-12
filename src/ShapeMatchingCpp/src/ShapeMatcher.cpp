@@ -503,7 +503,11 @@ static float scoreBilinear(const GradField& g, const RotF& m, float tx, float ty
 // 候选去重 NMS (层内): 平移±1px, 角度±0.75步长, 缩放±0.75步长
 // 窗口收紧到半个格点左右: 金字塔粗层判别力有限, 两个得分接近但不同的峰
 // (例如缩放格点两侧) 都必须存活到下一层精化, 否则会丢掉真实候选
-static std::vector<Cand> nmsCands(std::vector<Cand>& cands, float stepA, float stepS, int maxKeep) {
+// tailMax > 0 时继续向后走: 前 maxKeep 个进 kept (主候选池), 其后按同一去重窗口
+// 最多再收 tailMax 个去重后的落选候选进 *tail —— 弱对比度目标常被强纹理杂波
+// 压到顶层百名开外, 这些落选者交由尾部的下一层稀疏探测复核 (见 findCoreT)。
+static std::vector<Cand> nmsCands(std::vector<Cand>& cands, float stepA, float stepS, int maxKeep,
+                                  std::vector<Cand>* tail = nullptr, int tailMax = 0) {
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.x != b.x) return a.x < b.x;
@@ -513,15 +517,48 @@ static std::vector<Cand> nmsCands(std::vector<Cand>& cands, float stepA, float s
     const float dA = 0.75f * stepA, dS = 0.75f * stepS + 1e-4f;
     for (const Cand& c : cands) {
         bool dup = false;
-        for (const Cand& k : kept) {
-            if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
-                angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
-                dup = true; break;
+        if (tail) {
+            for (const Cand& k : kept) {
+                if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
+                    angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
+                    dup = true; break;
+                }
+            }
+            for (const Cand& k : *tail) {
+                if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
+                    angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
+                    dup = true; break;
+                }
+            }
+        } else {
+            for (const Cand& k : kept) {
+                if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
+                    angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
+                    dup = true; break;
+                }
             }
         }
         if (!dup) {
-            kept.push_back(c);
-            if ((int)kept.size() >= maxKeep) break;
+            if ((int)kept.size() < maxKeep) {
+                kept.push_back(c);
+            } else if (tail && tailMax > 0) {
+                // 尾部内部用更宽的去重窗口 (±2px, ±1.5 步长): 杂波峰簇在顶层散布
+                // 2-3px/多角度, 紧窗口几乎不合并 (实测 21K 原始 -> 21K 去重), 弱目标
+                // 的真实排名被簇内重复抬高; 宽窗口压缩杂波簇, 让出尾部名额。
+                bool dup2 = false;
+                for (const Cand& k : *tail) {
+                    if (std::fabs(c.x - k.x) <= 2.f && std::fabs(c.y - k.y) <= 2.f &&
+                        angDiffDeg(c.ang, k.ang) <= 1.5f * dA && std::fabs(c.scale - k.scale) <= 1.0f * dS) {
+                        dup2 = true; break;
+                    }
+                }
+                if (!dup2) {
+                    tail->push_back(c);
+                    if ((int)tail->size() >= tailMax) break;
+                }
+            } else {
+                break;
+            }
         }
     }
     return kept;
@@ -541,9 +578,13 @@ static inline double parabolaOffset(double Sm, double S0, double Sp, double h, d
 // 对搜索图第 0 层做 σ=1 平滑梯度幅值统计, 取低分位数 P40 乘系数 1.5, 夹在 [1.0, 4.0]:
 //   - 噪声大的图分位数高 -> 阈值自动抬高, 弱纹理不再污染评分底噪;
 //   - 弱光/离焦图分位数低 -> 阈值自动降到底部, 保留弱梯度的方向信号。
+// 模板上限 (弱对比度目标): 阈值同时不得超过模板自身最小对比度 minContrast 的 20%
+//   —— 场景里目标的边缘不可能比模板对应边缘更 强, 阈值远超模板下限会把目标
+//   本体清零 (浮雕/水印/低反差目标被强杂波淹没的根因之一)。下限用 P40×0.8
+//   兑底, 保证强噪声图仍按噪声统计抬高阈值。
 // 实测 (data/test): P40 在 0.7~1.75 之间, 推导值 1.04~2.62, 旧固定值 1.5 位于其中。
 // 幅值直方图计数 (bin 宽 0.25, 覆盖 Sobel 幅值全域) 取代百万像素全排序, 每帧开销 <1ms。
-float inferSearchMinContrast(const Image8& img) {
+float inferSearchMinContrast(const Image8& img, double tplMinContrast) {
     if (img.data.empty() || img.w < 2 || img.h < 2) return 1.5f;
     Image32f f = toFloat(img), gx, gy;
     smoothedGradients(f, gx, gy);
@@ -565,7 +606,10 @@ float inferSearchMinContrast(const Image8& img) {
     }
     if (bi >= NB) bi = NB - 1;
     const float p40 = (bi + 0.5f) * 0.25f;
-    return std::min(4.0f, std::max(1.0f, p40 * 1.5f));
+    float thr = p40 * 1.5f;
+    if (tplMinContrast > 0)
+        thr = std::min(thr, std::max(p40 * 0.8f, (float)(tplMinContrast * 0.2)));
+    return std::min(4.0f, std::max(1.0f, thr));
 }
 
 // ---------------- 创建模版 ----------------
@@ -1228,11 +1272,103 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
 
     std::vector<Cand> cands;
     for (auto& tc : threadCands) cands.insert(cands.end(), tc.begin(), tc.end());
-    cands = nmsCands(cands, (float)stepTop, (float)I.scaleStepAt(top), P.maxCandidates);
+    // 尾部救援 (弱对比度目标): 顶层模型点少且经过重度模糊, 目标的顶层方向信号
+    // 会被强纹理杂波淹没 (实测弱浮雕目标顶层排名可到数百名开外), 且顶层峰位
+    // 偏差可达 2-3 格 (评分包络歪斜)。主候选池只留 maxCandidates 个, 落选者中
+    // 取去重后的 tailMax 个, 在下下层 (判别力已恢复, 目标得分反超杂波) 用稀疏
+    // 窗口探测复核; 探测达标的按探测分取优、用探测位姿替换后并入精化池。
+    // 开销有界: 探测点数 capped, 窗口 7x7 步长 = 2^层距; 可用 SM_NO_TAIL_RESCUE 关闭。
+    std::vector<Cand> tail;
+    static const bool kNoTailRescue = std::getenv("SM_NO_TAIL_RESCUE") != nullptr;
+    const int tailMax = kNoTailRescue ? 0 : std::min(std::max(1000, P.maxCandidates * 8), 1200);
+    cands = nmsCands(cands, (float)stepTop, (float)I.scaleStepAt(top), P.maxCandidates,
+                     tailMax > 0 ? &tail : nullptr, tailMax);
     if (P.verbose) {
-        std::printf("[trace] top-level %zu candidates:\n", cands.size());
+        std::printf("[trace] top-level %zu candidates (tail %zu):\n", cands.size(), tail.size());
         for (const Cand& c : cands)
             std::printf("[trace]   L%d x=%.1f y=%.1f ang=%.2f s=%.4f sc=%.3f\n", top, c.x, c.y, c.ang, c.scale, c.score);
+    }
+    // 探测层: 尽量用下三层 (判别力强, 目标得分明显反超杂波); 层数不足时退到下二层,
+    // 再不足 (L<3) 取消救援 —— 小模板/小图不存在本问题。
+    int pl = top - 3;
+    if (pl < 1) pl = top - 2;
+    if (pl >= 1 && !tail.empty()) {
+        const GradField& fp = fields[pl];
+        const Impl::Level& lvp = I.lv[pl];
+        const int padP = padOf[pl];
+        const int Wp2 = fp.w - 2 * padP, Hp2 = fp.h - 2 * padP;
+        const double scMap = std::pow(2.0, top - pl);  // top 层 -> 探测层坐标倍率
+        const int kRad = 3 * (1 << (top - pl));        // 覆盖顶层峰位主要偏差 (精化再延伸 1.5 格)
+        const int kStride = 1 << (top - pl);
+        const int probePts = std::min(40, lvp.n);      // 探测用点子集 (点序已打乱, 统计等价)
+        struct Probed { float score; int bx, by; Cand c; };
+        std::vector<Probed> probed;
+        probed.reserve(tail.size());
+        for (const Cand& c : tail) {
+            RotNN rot;
+            I.buildRotNN(lvp, deg2rad((double)c.ang), (double)c.scale, rot, fp.w, probePts);
+            const int cxp = (int)std::lround(c.x * scMap), cyp = (int)std::lround(c.y * scMap);
+            float best = -1.f;
+            int bxp = -1, byp = -1;
+            for (int dy = -kRad; dy <= kRad; dy += kStride) {
+                const int tyi = cyp + dy;
+                if (tyi < 0 || tyi >= Hp2) continue;
+                const int rb = (tyi + padP) * fp.w + padP;
+                for (int dx = -kRad; dx <= kRad; dx += kStride) {
+                    const int txi = cxp + dx;
+                    if (txi < 0 || txi >= Wp2) continue;
+                    bool ab = false;
+                    const float sc = scorePad<kAbs>(fp, rot, rb + txi, minScore, &ab);
+                    if (!ab && sc > best) { best = sc; bxp = txi; byp = tyi; }
+                }
+            }
+            if (bxp >= 0) probed.push_back(Probed{best, bxp, byp, c});
+        }
+        std::sort(probed.begin(), probed.end(), [](const Probed& a, const Probed& b) {
+            if (a.score != b.score) return a.score > b.score;
+            if (a.c.x != b.c.x) return a.c.x < b.c.x;
+            return a.c.y < b.c.y;
+        });
+        const float dA = 0.75f * (float)stepTop, dS = 0.75f * (float)I.scaleStepAt(top) + 1e-4f;
+        const int tailAdmit = std::max(120, P.maxCandidates / 2);   // 探测层判别力仍有限, 准入从宽
+        std::vector<Cand> admitted;
+        admitted.reserve(tailAdmit);
+        for (const Probed& pr : probed) {
+            if ((int)admitted.size() >= tailAdmit) break;
+            bool dup = false;
+            for (const Cand& k : cands) {
+                if (std::fabs((float)(pr.bx / scMap) - k.x) <= 2.f && std::fabs((float)(pr.by / scMap) - k.y) <= 2.f &&
+                    angDiffDeg(pr.c.ang, k.ang) <= dA && std::fabs(pr.c.scale - k.scale) <= dS) {
+                    dup = true; break;
+                }
+            }
+            for (const Cand& k : admitted) {
+                if (std::fabs((float)(pr.bx / scMap) - k.x) <= 2.f && std::fabs((float)(pr.by / scMap) - k.y) <= 2.f &&
+                    angDiffDeg(pr.c.ang, k.ang) <= dA && std::fabs(pr.c.scale - k.scale) <= dS) {
+                    dup = true; break;
+                }
+            }
+            if (!dup) {
+                Cand nc = pr.c;
+                nc.x = (float)(pr.bx / scMap);         // 探测层位姿回写 top 层坐标系
+                nc.y = (float)(pr.by / scMap);
+                admitted.push_back(nc);
+            }
+        }
+        if (!admitted.empty()) {
+            if (P.verbose) {
+                std::printf("[trace] tail rescue: %zu probed (probeL=L%d), admitted %zu:\n",
+                            probed.size(), pl, admitted.size());
+                const size_t kShow = 12;
+                for (size_t i = 0; i < probed.size() && i < kShow; ++i)
+                    std::printf("[trace]   probe sc=%.3f L%d x=%.1f y=%.1f ang=%.2f s=%.4f\n",
+                                probed[i].score, pl, (float)(probed[i].bx / scMap),
+                                (float)(probed[i].by / scMap), probed[i].c.ang, probed[i].c.scale);
+                for (const Cand& c : admitted)
+                    std::printf("[trace]   admit L%d x=%.1f y=%.1f ang=%.2f s=%.4f\n", top, c.x, c.y, c.ang, c.scale);
+            }
+            for (const Cand& c : admitted) cands.push_back(c);
+        }
     }
     if (cands.empty()) return {};
 
@@ -1327,10 +1463,11 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
         });
         cands.clear();
         for (auto& o : outP) cands.insert(cands.end(), o.begin(), o.end());
-        // 候选逐层裁减: 顶层判别力有限需保留较多 (16), 越向下判别力越强, 保留越少;
-        // L1 -> L0 前保留 10 (L0 只需 8)。大幅减少 scorePad 调用且不损失真候选。
+        // 候选逐层裁减: 顶层判别力有限需保留较多 (20, 含尾部救援并入的候选),
+        // 越向下判别力越强, 保留越少; L1 -> L0 前保留 10 (L0 只需 8)。
+        // 大幅减少 scorePad 调用且不损失真候选。
         const int depth = top - l;
-        const int keepN = (depth <= 1) ? std::min(P.maxCandidates, 16)
+        const int keepN = (depth <= 1) ? std::min(P.maxCandidates, 20)
                         : (depth == 2) ? std::min(P.maxCandidates, 12)
                                        : std::min(P.maxCandidates, 10);
         cands = nmsCands(cands, (float)stepA, (float)I.scaleStepAt(l), keepN);
