@@ -14,4 +14,4 @@
 - [x] `sbm_*` 系列的导出名、结构体布局、调用约定完全未改，旧门面契约测试与 C 兼容工具通过。
 
 
-**实施记录 (commit 待填):** 已实现：SM_C_API_VERSION=3；SmcTplInfo 末尾追加 search_min_contrast/min_contrast_auto/min_edge_len_auto（前面字段偏移不变）；SmcTplParams.search_min_contrast 保留废弃；SmcMatchParams 末尾新增 search_min_contrast(0=自动)；Python 门面 ctypes 布局/信息字典/清单 auto 段同步；三个契约测试与 C 兼容工具全过；sbm_* 布局未动。
+**实施记录 (commit 826367d):** 已实现：SM_C_API_VERSION=3；SmcTplInfo 末尾追加 search_min_contrast/min_contrast_auto/min_edge_len_auto（前面字段偏移不变）；SmcTplParams.search_min_contrast 保留废弃；SmcMatchParams 末尾新增 search_min_contrast(0=自动)；Python 门面 ctypes 布局/信息字典/清单 auto 段同步；三个契约测试与 C 兼容工具全过；sbm_* 布局未动。
