@@ -132,10 +132,14 @@ struct PreparedSearch {
 };
 
 // 构建共享搜索缓冲。maxR0 = 参与模板的最大半径 (直径/2), 决定各层 pad;
-// searchThr = 搜索侧梯度清零阈值 (调用方已解析: 手动值或 inferSearchMinContrast
-// 的推导结果); dysm = 搜索侧屏蔽区域 (可空)。实际采用值写入 out.searchThr。
+// searchThr > 0 = 手动搜索侧梯度清零阈值 (直接建各层场);
+// searchThr <= 0 = 自动: L0 以 thr=0 建场并保留 mag, 由 mag 直方图推导阈值后
+//   统一清零 (免去独立 infer 路径对整图的重复 toFloat/平滑/平方和);
+//   tplMinContrastForAuto = 自动推导的模板侧封顶用最小对比度 (可 0 = 不封顶)。
+// dysm = 搜索侧屏蔽区域 (可空)。实际采用值写入 out.searchThr。
 void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
-                   const Image8* dysm, PreparedSearch& out);
+                   const Image8* dysm, PreparedSearch& out,
+                   double tplMinContrastForAuto = 0.0);
 
 // 匹配期搜索侧最小对比度自动推导 (ADR-0003): 对搜索图第 0 层做 σ=1 平滑梯度幅值
 // 统计, 取低分位数 P40 乘系数 1.5, 夹在 [1.0, 4.0]。噪声大的图分位数高 -> 自动抬高,
@@ -144,6 +148,12 @@ void prepareSearch(const Image8& searchImg, int levels, double maxR0, float sear
 // 弱对比度目标 (浮雕/水印) 的场景边缘不可能强过模板对应边缘, 阈值远超模板下限
 // 会把目标本体清零。多模板时传参与模板中最小的 minContrast。
 float inferSearchMinContrast(const Image8& searchImg, double tplMinContrast = 0.0);
+
+// 同上, 但幅值直方图取自已建好的第 0 层梯度场 mag (threshold=0 建场时保留全量幅值,
+// 免去重复的整图 toFloat/平滑/平方和; 免 sqrt —— mag 已是幅值)。
+// 注: 平滑内核与 gradientField 一致 (gauss5H fmadd 版), 与 gaussBlur 逐位一致版
+// 在 ULP 级有差异, 阈值仅可能在直方图 bin 边界上相差 1 档 (0.25)。
+float inferSearchMinContrastFromMag(const std::vector<float>& magL0, double tplMinContrast = 0.0);
 
 // ---------------- 匹配器 ----------------
 class ShapeMatcher {

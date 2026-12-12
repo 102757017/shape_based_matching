@@ -129,20 +129,27 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
         const double mc = e->sm->autoReport().minContrast;
         if (mc > 0 && (tplMinContrast <= 0 || mc < tplMinContrast)) tplMinContrast = mc;
     }
-    const float searchThr = (MP.searchMinContrast > 0)
-                                ? (float)MP.searchMinContrast
-                                : inferSearchMinContrast(search, tplMinContrast);
-    PreparedSearch ps;
+    // 搜索侧阈值 (ADR-0003): 手动值 (>0) 直接建场; 0 = 自动 —— 交给 prepareSearch
+    // 在 L0 梯度场 (thr=0, 含 mag) 上按 mag 直方图推导并统一清零, 免去独立
+    // inferSearchMinContrast 对整图的重复 toFloat/平滑/平方和 (每帧热点)。
+    const float searchThr = (MP.searchMinContrast > 0) ? (float)MP.searchMinContrast : 0.f;
+    // PreparedSearch 按线程复用: 金字塔/梯度场缓冲同尺寸时跨帧免重新分配/缺页
+    // (1921x1281 五层金字塔+梯度场 ~30MB, 每帧重分配的 mmap+缺页开销显著)。
+    // 线程约定与 ParallelPool 一致: 同一句柄不支持并发, 不同句柄/线程互不干扰。
+    static thread_local PreparedSearch psReuse;
+    PreparedSearch& ps = psReuse;
     // dysm 两种语义: 屏蔽区域 (默认) 进梯度场; 搜索区域不屏蔽梯度, 只限制结果位置
-    prepareSearch(search, Lmax, maxR0, searchThr, (dysm && !MP.dysmAsRegion) ? dysm : nullptr, ps);
+    prepareSearch(search, Lmax, maxR0, searchThr, (dysm && !MP.dysmAsRegion) ? dysm : nullptr, ps,
+                  tplMinContrast);
     ps.region = (dysm && MP.dysmAsRegion) ? dysm : nullptr;
+    const float usedThr = ps.searchThr;
 
     // 3) 各模板在共享缓冲上匹配
     std::vector<ScoredMatch> all;
     all.reserve(sel.size() * (size_t)std::max(1, MP.maxMatches));
     for (const Entry* e : sel) {
         // 实际采用的搜索侧阈值写入模板报告, 供模板信息查询/界面回填 (ADR-0003)
-        e->sm->noteSearchMinContrast(searchThr);
+        e->sm->noteSearchMinContrast(usedThr);
         // 匹配期只覆盖搜索行为参数; 角度/缩放范围与极性沿用各模板的训练参数
         MatcherParams fp = e->tp;
         fp.minScore = MP.minScore;
@@ -181,7 +188,7 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
 
     // 5) ICP 位姿精化 (共享场景; 采纳前做 fitness/rmse/增量幅度三重校验)
     if (MP.useIcp) {
-        const float strongThr = searchThr * 3.0f;
+        const float strongThr = usedThr * 3.0f;
         EdgePointSet spts = cannyPoints(ps.pyr[0], strongThr, 3);   // minSegLen=3 滤除噪声短边
         IcpScene scene;
         const double mcd = MP.icpMaxCorrDist > 0

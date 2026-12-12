@@ -508,58 +508,123 @@ static float scoreBilinear(const GradField& g, const RotF& m, float tx, float ty
 // 压到顶层百名开外, 这些落选者交由尾部的下一层稀疏探测复核 (见 findCoreT)。
 static std::vector<Cand> nmsCands(std::vector<Cand>& cands, float stepA, float stepS, int maxKeep,
                                   std::vector<Cand>* tail = nullptr, int tailMax = 0) {
-    std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+    auto cmp = [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.x != b.x) return a.x < b.x;
         return a.y < b.y;
-    });
+    };
+    auto close = [](const Cand& a, const Cand& b, float dA, float dS, float wx, float wy) {
+        return std::fabs(a.x - b.x) <= wx && std::fabs(a.y - b.y) <= wy &&
+               angDiffDeg(a.ang, b.ang) <= dA && std::fabs(a.scale - b.scale) <= dS;
+    };
     std::vector<Cand> kept;
+    const size_t n = cands.size();
+    if (n == 0) return kept;
     const float dA = 0.75f * stepA, dS = 0.75f * stepS + 1e-4f;
-    for (const Cand& c : cands) {
-        bool dup = false;
-        if (tail) {
-            for (const Cand& k : kept) {
-                if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
-                    angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
-                    dup = true; break;
-                }
-            }
-            for (const Cand& k : *tail) {
-                if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
-                    angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
-                    dup = true; break;
-                }
-            }
-        } else {
-            for (const Cand& k : kept) {
-                if (std::fabs(c.x - k.x) <= 1.f && std::fabs(c.y - k.y) <= 1.f &&
-                    angDiffDeg(c.ang, k.ang) <= dA && std::fabs(c.scale - k.scale) <= dS) {
-                    dup = true; break;
-                }
-            }
+    const bool wantTail = (tail && tailMax > 0);
+    // 大输入 (杂波场景顶层可达数万候选) 分块部分排序: 先只对前缀 partial_sort 并去重
+    // 扫描, kept+tail 收集满即停; 未满再扩大前缀续扫。partial_sort 扩大前缀时已排序
+    // 部分保持不变 (同为全局 top-k), 准入顺序与整堆排序逐位一致。典型帧第一个前缀
+    // (约 need*4) 内即收集满, 免整堆 O(n log n) 排序。
+    const size_t need = (size_t)maxKeep + (wantTail ? tailMax : 0);
+    const size_t chunk = std::max<size_t>(need * 4, 4096);
+    const bool chunked = n > chunk * 2;
+    // 空间网格去重: 数万候选 × 千级池的线性去重是主要开销 (实测 3ms+/帧);
+    // 4px 格 + 3x3 邻域把每次窗口查询从 O(池大小) 降到 O(格内条目)。
+    // 只覆盖 kept/tail 两种追加型池; 查询窗口最大 ±2px < 格宽+邻域, 不漏配。
+    const bool useGrid = wantTail && n > 2048;
+    int gw = 0, gh = 0;
+    std::vector<std::vector<std::pair<int8_t, int32_t>>> grid;   // (0=kept,1=tail, 池内下标)
+    if (useGrid) {
+        int mx = 0, my = 0;
+        for (const Cand& c : cands) {
+            const int ix = (int)c.x, iy = (int)c.y;
+            if (ix > mx) mx = ix;
+            if (iy > my) my = iy;
         }
-        if (!dup) {
-            if ((int)kept.size() < maxKeep) {
-                kept.push_back(c);
-            } else if (tail && tailMax > 0) {
-                // 尾部内部用更宽的去重窗口 (±2px, ±1.5 步长): 杂波峰簇在顶层散布
-                // 2-3px/多角度, 紧窗口几乎不合并 (实测 21K 原始 -> 21K 去重), 弱目标
-                // 的真实排名被簇内重复抬高; 宽窗口压缩杂波簇, 让出尾部名额。
-                bool dup2 = false;
-                for (const Cand& k : *tail) {
-                    if (std::fabs(c.x - k.x) <= 2.f && std::fabs(c.y - k.y) <= 2.f &&
-                        angDiffDeg(c.ang, k.ang) <= 1.5f * dA && std::fabs(c.scale - k.scale) <= 1.0f * dS) {
-                        dup2 = true; break;
+        const int CS = 4;
+        gw = mx / CS + 2; gh = my / CS + 2;
+        grid.assign((size_t)gw * gh, {});
+    }
+    auto gridQuery = [&](const Cand& c, float dAv, float dSv, float wx, float wy,
+                         bool chkKept, bool chkTail) -> bool {
+        const int CS = 4;
+        const int cx = std::min(gw - 1, (int)c.x / CS), cy = std::min(gh - 1, (int)c.y / CS);
+        for (int gy2 = std::max(0, cy - 1); gy2 <= std::min(gh - 1, cy + 1); ++gy2)
+            for (int gx2 = std::max(0, cx - 1); gx2 <= std::min(gw - 1, cx + 1); ++gx2)
+                for (const auto& e : grid[(size_t)gy2 * gw + gx2]) {
+                    if (e.first == 0) {
+                        if (chkKept && close(c, kept[e.second], dAv, dSv, wx, wy)) return true;
+                    } else {
+                        if (chkTail && close(c, (*tail)[e.second], dAv, dSv, wx, wy)) return true;
                     }
                 }
-                if (!dup2) {
-                    tail->push_back(c);
-                    if ((int)tail->size() >= tailMax) break;
+        return false;
+    };
+    auto gridInsert = [&](int pool, int idx) {
+        const Cand& c = (pool == 0) ? kept[idx] : (*tail)[idx];
+        const int CS = 4;
+        const int cx = std::min(gw - 1, (int)c.x / CS), cy = std::min(gh - 1, (int)c.y / CS);
+        grid[(size_t)cy * gw + cx].emplace_back((int8_t)pool, (int32_t)idx);
+    };
+    size_t sorted = 0, scanned = 0;
+    bool done = false;
+    while (!done) {
+        size_t target;
+        if (!chunked) {
+            std::sort(cands.begin(), cands.end(), cmp);
+            target = n;
+        } else {
+            target = (sorted == 0) ? std::min(chunk, n)
+                                   : std::min(sorted * 4 < sorted ? n : sorted * 4, n);  // 防溢出
+            if (target <= sorted) { std::sort(cands.begin(), cands.end(), cmp); target = n; }
+            else std::partial_sort(cands.begin(), cands.begin() + (long)target, cands.end(), cmp);
+        }
+        sorted = target;
+        for (; scanned < sorted; ++scanned) {
+            const Cand& c = cands[scanned];
+            bool dup;
+            if (tail) {
+                // 紧窗口 (±1px, ±1 步长): kept 与 tail 都查
+                dup = useGrid ? gridQuery(c, dA, dS, 1.f, 1.f, true, true)
+                              : false;
+                if (!useGrid) {
+                    for (const Cand& k : kept)
+                        if (close(c, k, dA, dS, 1.f, 1.f)) { dup = true; break; }
+                    if (!dup)
+                        for (const Cand& k : *tail)
+                            if (close(c, k, dA, dS, 1.f, 1.f)) { dup = true; break; }
                 }
             } else {
-                break;
+                dup = false;
+                for (const Cand& k : kept)
+                    if (close(c, k, dA, dS, 1.f, 1.f)) { dup = true; break; }
+            }
+            if (!dup) {
+                if ((int)kept.size() < maxKeep) {
+                    kept.push_back(c);
+                    if (useGrid) gridInsert(0, (int)kept.size() - 1);
+                } else if (wantTail) {
+                    // 尾部内部用更宽的去重窗口 (±2px, ±1.5 步长): 杂波峰簇在顶层散布
+                    // 2-3px/多角度, 紧窗口几乎不合并 (实测 21K 原始 -> 21K 去重), 弱目标
+                    // 的真实排名被簇内重复抬高; 宽窗口压缩杂波簇, 让出尾部名额。
+                    bool dup2 = useGrid ? gridQuery(c, 1.5f * dA, dS, 2.f, 2.f, false, true)
+                                        : false;
+                    if (!dup2 && !useGrid) {
+                        for (const Cand& k : *tail)
+                            if (close(c, k, 1.5f * dA, dS, 2.f, 2.f)) { dup2 = true; break; }
+                    }
+                    if (!dup2) {
+                        tail->push_back(c);
+                        if (useGrid) gridInsert(1, (int)tail->size() - 1);
+                        if ((int)tail->size() >= tailMax) { done = true; break; }
+                    }
+                } else {
+                    done = true; break;
+                }
             }
         }
+        if (sorted >= n) done = true;
     }
     return kept;
 }
@@ -584,18 +649,8 @@ static inline double parabolaOffset(double Sm, double S0, double Sp, double h, d
 //   兑底, 保证强噪声图仍按噪声统计抬高阈值。
 // 实测 (data/test): P40 在 0.7~1.75 之间, 推导值 1.04~2.62, 旧固定值 1.5 位于其中。
 // 幅值直方图计数 (bin 宽 0.25, 覆盖 Sobel 幅值全域) 取代百万像素全排序, 每帧开销 <1ms。
-float inferSearchMinContrast(const Image8& img, double tplMinContrast) {
-    if (img.data.empty() || img.w < 2 || img.h < 2) return 1.5f;
-    Image32f f = toFloat(img), gx, gy;
-    smoothedGradients(f, gx, gy);
-    enum { NB = 4096 };                       // [0, 1024) 幅值域, bin 宽 0.25
-    uint32_t hist[NB] = {0};
-    const size_t n = gx.data.size();
-    for (size_t i = 0; i < n; ++i) {
-        const float m = std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]);
-        int b = (int)(m * 4.0f);
-        hist[b < 0 ? 0 : (b >= NB ? NB - 1 : b)]++;
-    }
+// P40 直方图 -> 搜索阈值 (共享核心): bin 宽 0.25 覆盖 [0,1024) 幅值域
+static float inferThrFromHist(const uint32_t* hist, int NB, uint64_t n, double tplMinContrast) {
     // P40: 累积计数到达 0.40*n 的 bin, 取 bin 中心为分位数估计
     const uint64_t target = (uint64_t)(n * 0.40 + 0.5);
     uint64_t acc = 0;
@@ -610,6 +665,79 @@ float inferSearchMinContrast(const Image8& img, double tplMinContrast) {
     if (tplMinContrast > 0)
         thr = std::min(thr, std::max(p40 * 0.8f, (float)(tplMinContrast * 0.2)));
     return std::min(4.0f, std::max(1.0f, thr));
+}
+
+float inferSearchMinContrast(const Image8& img, double tplMinContrast) {
+    if (img.data.empty() || img.w < 2 || img.h < 2) return 1.5f;
+    // 全链缓冲按线程复用: 1921x1281 图每帧 5 个 ~10MB 临时缓冲的 mmap/munmap
+    // + 缺页是本函数主要开销 (实测缺页成本与卷积计算同量级), 复用后免重新分配。
+    static thread_local Image32f fBuf, gxBuf, gyBuf;
+    toFloatInto(img, fBuf);
+    smoothedGradients(fBuf, gxBuf, gyBuf);   // 内部已行级并行 (大图热点, 占本函数绝大部分耗时)
+    enum { NB = 4096 };                       // [0, 1024) 幅值域, bin 宽 0.25
+    std::vector<uint32_t> hist((size_t)NB, 0u);
+    const size_t n = gxBuf.data.size();
+    const float* gxp = gxBuf.data.data();
+    const float* gyp = gyBuf.data.data();
+    // 幅值直方图计数: 分块并行各自局部计数后归并 (百万像素全扫描的主要开销)
+    const int nth = (n >= (1u << 16)) ? std::max(1, (int)std::thread::hardware_concurrency()) : 1;
+    if (nth <= 1) {
+        for (size_t i = 0; i < n; ++i) {
+            const float m = std::sqrt(gxp[i] * gxp[i] + gyp[i] * gyp[i]);
+            int b = (int)(m * 4.0f);
+            hist[b < 0 ? 0 : (b >= NB ? NB - 1 : b)]++;
+        }
+    } else {
+        std::vector<uint32_t> hists((size_t)NB * nth, 0u);
+        parallelFor(nth, nth, [&](int tid, int) {
+            uint32_t* hh = &hists[(size_t)tid * NB];
+            const size_t chunk = (n + nth - 1) / nth;
+            const size_t i0 = std::min(n, (size_t)tid * chunk), i1 = std::min(n, i0 + chunk);
+            for (size_t i = i0; i < i1; ++i) {
+                const float m = std::sqrt(gxp[i] * gxp[i] + gyp[i] * gyp[i]);
+                int b = (int)(m * 4.0f);
+                hh[b < 0 ? 0 : (b >= NB ? NB - 1 : b)]++;
+            }
+        });
+        for (int t = 0; t < nth; ++t) {
+            const uint32_t* hh = &hists[(size_t)t * NB];
+            for (int b = 0; b < NB; ++b) hist[b] += hh[b];
+        }
+    }
+    return inferThrFromHist(hist.data(), NB, (uint64_t)n, tplMinContrast);
+}
+
+// 从已建好的 L0 梯度场 mag 推导搜索阈值 (threshold=0 建场时 mag 保留全量幅值):
+// 免 sqrt (mag 已是幅值), 免整图重复 toFloat/平滑 —— MultiMatcher 每帧主路径。
+float inferSearchMinContrastFromMag(const std::vector<float>& magL0, double tplMinContrast) {
+    const size_t n = magL0.size();
+    if (n < 4) return 1.5f;
+    enum { NB = 4096 };
+    std::vector<uint32_t> hist((size_t)NB, 0u);
+    const float* mp = magL0.data();
+    const int nth = (n >= (1u << 16)) ? std::max(1, (int)std::thread::hardware_concurrency()) : 1;
+    if (nth <= 1) {
+        for (size_t i = 0; i < n; ++i) {
+            int b = (int)(mp[i] * 4.0f);
+            hist[b < 0 ? 0 : (b >= NB ? NB - 1 : b)]++;
+        }
+    } else {
+        std::vector<uint32_t> hists((size_t)NB * nth, 0u);
+        parallelFor(nth, nth, [&](int tid, int) {
+            uint32_t* hh = &hists[(size_t)tid * NB];
+            const size_t chunk = (n + nth - 1) / nth;
+            const size_t i0 = std::min(n, (size_t)tid * chunk), i1 = std::min(n, i0 + chunk);
+            for (size_t i = i0; i < i1; ++i) {
+                int b = (int)(mp[i] * 4.0f);
+                hh[b < 0 ? 0 : (b >= NB ? NB - 1 : b)]++;
+            }
+        });
+        for (int t = 0; t < nth; ++t) {
+            const uint32_t* hh = &hists[(size_t)t * NB];
+            for (int b = 0; b < NB; ++b) hist[b] += hh[b];
+        }
+    }
+    return inferThrFromHist(hist.data(), NB, (uint64_t)n, tplMinContrast);
 }
 
 // ---------------- 创建模版 ----------------
@@ -1063,8 +1191,26 @@ static void applyDysmToFields(const Image8& dysm, std::vector<GradField>& fields
     }
 }
 
+// 按阈值清零梯度场弱梯度 (与逐像素阈值计算逐位一致): mag < thr 的像素 dx/dy 清零。
+// 仅配合 threshold=0 + withMag=true 建的场使用 (mag 覆盖全部像素)。
+// mag 本身不清零: 它只在本函数判定用, 之后调用方释放 (dx/dy 才是评分输入)。
+static void applyFieldMinContrast(GradField& f, float thr) {
+    const size_t n = (size_t)f.w * f.h;
+    float* dxp = f.dx.data();
+    float* dyp = f.dy.data();
+    const float* mp = f.mag.data();
+    const int nth = std::max(1u, std::thread::hardware_concurrency());
+    parallelFor(nth, nth, [&](int tid, int) {
+        const size_t chunk = (n + nth - 1) / nth;
+        const size_t i0 = std::min(n, (size_t)tid * chunk), i1 = std::min(n, i0 + chunk);
+        for (size_t i = i0; i < i1; ++i) {
+            if (mp[i] < thr) { dxp[i] = 0.f; dyp[i] = 0.f; }
+        }
+    });
+}
+
 void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
-                   const Image8* dysm, PreparedSearch& out) {
+                   const Image8* dysm, PreparedSearch& out, double tplMinContrastForAuto) {
     int Ls = std::max(1, levels);
     while (Ls > 2 && (std::min(searchImg.w, searchImg.h) >> (Ls - 1)) < 4) --Ls;
     out.L = Ls;
@@ -1072,16 +1218,38 @@ void prepareSearch(const Image8& searchImg, int levels, double maxR0, float sear
     buildPyramid(searchImg, out.pyr, Ls);
     out.fields.resize(Ls);
     out.padOf.assign(Ls, 0);
+    const bool autoThr = (searchThr <= 0);
+    static const bool kProfPrep = std::getenv("SM_PROF_PREP") != nullptr;
+    double _tq = kProfPrep ? nowMs() : 0;
+    double _tPyr = 0, _tL0 = 0, _tInfer = 0, _tApply = 0;
     for (int l = 0; l < Ls; ++l) {
         if (l >= 1) {
+            // l=0 已处理完 (自动模式下 out.searchThr 已推导), 粗层用同一阈值
             const int pad = (int)std::ceil(maxR0 / std::pow(2.0, l) * 1.1) + 3;
-            gradientFieldPadded(out.pyr[l], searchThr, pad, out.fields[l]);
+            gradientFieldPadded(out.pyr[l], out.searchThr, pad, out.fields[l]);
             out.padOf[l] = pad;
+        } else if (autoThr) {
+            // 自动阈值: L0 以 thr=0 建场并保留 mag, 幅值直方图融合在建场内核里
+            // (一次平滑/平方和, 免独立 infer 路径对整图的重复 toFloat/平滑/扫描),
+            // 由直方图推导阈值后统一清零 dx/dy; mag 判定完即弃用。
+            std::vector<uint32_t> hist;
+            if (kProfPrep) _tPyr = nowMs();
+            gradientField(out.pyr[0], 0.0f, out.fields[0], true, &hist);
+            if (kProfPrep) _tL0 = nowMs();
+            out.searchThr = inferThrFromHist(hist.data(), SM_MAG_HIST_BINS,
+                                             (uint64_t)out.fields[0].mag.size(), tplMinContrastForAuto);
+            if (kProfPrep) _tInfer = nowMs();
+            applyFieldMinContrast(out.fields[0], out.searchThr);
+            if (kProfPrep) _tApply = nowMs();
+            // mag 判定完即弃用 (不清容量: 跨帧复用缓冲避免每帧重分配/缺页)
         } else {
             gradientField(out.pyr[0], searchThr, out.fields[0], false);
         }
     }
     if (dysm) applyDysmToFields(*dysm, out.fields, out.padOf, Ls, searchImg.w, searchImg.h);
+    if (kProfPrep)
+        std::printf("[profp] pyr: %.1f  L0field(+hist): %.1f  infer: %.2f  apply: %.1f  L1-4: %.1f\n",
+                    _tPyr - _tq, _tL0 - _tPyr, _tInfer - _tL0, _tApply - _tInfer, nowMs() - _tApply);
 }
 
 // ---------------- 搜索匹配 ----------------
@@ -1281,8 +1449,11 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
     std::vector<Cand> tail;
     static const bool kNoTailRescue = std::getenv("SM_NO_TAIL_RESCUE") != nullptr;
     const int tailMax = kNoTailRescue ? 0 : std::min(std::max(1000, P.maxCandidates * 8), 1200);
+    double _tn = P.verbose ? nowMs() : 0;
+    if (P.verbose) std::printf("[trace] top raw candidates: %zu\n", cands.size());
     cands = nmsCands(cands, (float)stepTop, (float)I.scaleStepAt(top), P.maxCandidates,
                      tailMax > 0 ? &tail : nullptr, tailMax);
+    if (P.verbose) std::printf("[time] top nms+tail collect: %.1f ms\n", nowMs() - _tn);
     if (P.verbose) {
         std::printf("[trace] top-level %zu candidates (tail %zu):\n", cands.size(), tail.size());
         for (const Cand& c : cands)
@@ -1302,10 +1473,12 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
         const int kStride = 1 << (top - pl);
         const int probePts = std::min(40, lvp.n);      // 探测用点子集 (点序已打乱, 统计等价)
         struct Probed { float score; int bx, by; Cand c; };
-        std::vector<Probed> probed;
-        probed.reserve(tail.size());
-        for (const Cand& c : tail) {
-            RotNN rot;
+        std::vector<Probed> probed(tail.size(), Probed{-1.f, -1, -1, Cand{}});
+        std::vector<RotNN> rotScratch(nt);   // 每线程复用, 免每候选 5 次向量分配
+        double _tp = P.verbose ? nowMs() : 0;
+        parallelFor((int)tail.size(), nt, [&](int ci, int tid) {
+            const Cand& c = tail[ci];
+            RotNN& rot = rotScratch[tid];
             I.buildRotNN(lvp, deg2rad((double)c.ang), (double)c.scale, rot, fp.w, probePts);
             const int cxp = (int)std::lround(c.x * scMap), cyp = (int)std::lround(c.y * scMap);
             float best = -1.f;
@@ -1322,8 +1495,12 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
                     if (!ab && sc > best) { best = sc; bxp = txi; byp = tyi; }
                 }
             }
-            if (bxp >= 0) probed.push_back(Probed{best, bxp, byp, c});
-        }
+            if (bxp >= 0) probed[ci] = Probed{best, bxp, byp, c};
+        });
+        probed.erase(std::remove_if(probed.begin(), probed.end(),
+                                    [](const Probed& p) { return p.bx < 0; }),
+                     probed.end());
+        if (P.verbose) std::printf("[time] tail probe: %.1f ms (%zu cands)\n", nowMs() - _tp, tail.size());
         std::sort(probed.begin(), probed.end(), [](const Probed& a, const Probed& b) {
             if (a.score != b.score) return a.score > b.score;
             if (a.c.x != b.c.x) return a.c.x < b.c.x;
@@ -1370,6 +1547,7 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
             for (const Cand& c : admitted) cands.push_back(c);
         }
     }
+    if (P.verbose) std::printf("[time] tail rescue total: %.1f ms\n", nowMs() - _tn);
     if (cands.empty()) return {};
 
     // ================= 逐层向下精化 (level L-2 .. 1) =================
@@ -1596,6 +1774,7 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
     if (P.verbose) std::printf("[time] level0: %.1f ms (cands=%zu)\n", nowMs() - _t0, cands.size());
 
     // ================= 最终重叠抑制 + 排序输出 =================
+    double _tf = P.verbose ? nowMs() : 0;
     std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score > b.score;
         if (a.x != b.x) return a.x < b.x;
@@ -1623,6 +1802,7 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
         if ((int)kept.size() >= P.maxMatches) break;
     }
 
+    if (P.verbose) std::printf("[time] final nms: %.1f ms (cands=%zu)\n", nowMs() - _tf, cands.size());
     // 位姿 -> MatchResult (x,y = ROI 中心; ox,oy = 旋转中心)
     std::vector<MatchResult> results;
     for (const Cand& c : kept) {

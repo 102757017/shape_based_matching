@@ -41,7 +41,14 @@ struct GradField {
     int w = 0, h = 0;
     std::vector<float> dx, dy, mag;
 };
-void gradientField(const Image32f& img, float minContrast, GradField& out, bool withMag = false);
+// 搜索侧阈值推导用的幅值直方图 bin 数 ([0,1024) 幅值域, bin 宽 0.25;
+// 与 inferSearchMinContrast 的分域一致, 见 ShapeMatcher.h)
+enum { SM_MAG_HIST_BINS = 4096 };
+// magHistOut 非空时 (须配合 withMag=true): 建场同时按幅值累加 SM_MAG_HIST_BINS
+// 直方图 (融合进建场内核, 免去对 mag 的第二次全图流式扫描), bin 宽 0.25 覆盖
+// [0,1024) 幅值域; 输出前先清零, 调用方据此做分位数统计。
+void gradientField(const Image32f& img, float minContrast, GradField& out, bool withMag = false,
+                   std::vector<uint32_t>* magHistOut = nullptr);
 // 带零边界的梯度场: 直接输出 (w+2*pad)x(h+2*pad) 的 padded 字段, 等价于
 // gradientField() + padField() 但省一次整图拷贝 (内容语义完全一致)
 void gradientFieldPadded(const Image32f& img, float minContrast, int pad, GradField& out);
