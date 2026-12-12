@@ -70,9 +70,13 @@ def main():
     d = win.collect_train_params()
     check(d == {"num_levels": 0, "angle_start": 0.0, "angle_extent": -1.0, "angle_step": 0.0,
                 "use_scale": True, "scale_min": 0.9, "scale_max": 1.1, "scale_step": 0.0,
-                "polarity": 0, "min_contrast": 0.0, "search_min_contrast": 0.0, "min_edge_len": 0,
+                "polarity": 0, "min_contrast": 0.0, "min_edge_len": 0,
                 "max_points": 0, "precise": True, "robust_check": True},
-          "默认 = 内核默认 (全角度 / 缩放 0.9~1.1 / 极性相同 / 数值项自动)")
+          "默认 = 内核默认 (全角度 / 缩放 0.9~1.1 / 极性相同 / 数值项自动; 无搜索侧阈值)")
+    check(win.collect_match_params() == {"search_min_contrast": 0.0},
+          "搜索侧最小对比度在匹配页且默认自动 (0 = 自动按测试图推导, ADR-0003)")
+    check(not hasattr(win, "train_search_min_contrast"),
+          "训练页不再有搜索侧最小对比度控件")
     check(not win.train_angle_start.isEnabled() and not win.train_angle_extent.isEnabled(),
           "全角度: 起始角 / 角度范围置灰")
     win.train_angle_mode.setCurrentIndex(1)
@@ -87,7 +91,7 @@ def main():
     win.train_scale_enable.setChecked(True)
     p = {"num_levels": 4, "angle_start": -15.0, "angle_extent": 30.0, "angle_step": 1.5, "use_scale": True,
          "scale_min": 0.8, "scale_max": 1.2, "scale_step": 0.02, "polarity": 2, "min_contrast": 12.0,
-         "search_min_contrast": 2.0, "min_edge_len": 8, "max_points": 1500, "precise": False,
+         "min_edge_len": 8, "max_points": 1500, "precise": False,
          "robust_check": False}
     win.set_train_params(p)
     check(win.collect_train_params() == p, "set_train_params -> collect_train_params 往返一致")
@@ -112,6 +116,23 @@ def main():
           "落盘 零件A.tpl.json + .tpl.png")
     check("角度步长" in win.train_report.text() and "鲁棒分" in win.train_report.text(),
           "⑥ 模板信息显示内核自动参数")
+    info_a = matcher.get_template_info("零件A")
+    robust_sfx = (f" (鲁棒 {info_a['robust_score']:.2f})" if info_a['robust_score'] >= 0 else "")
+    got = (win.train_levels.derived_text(), win.train_min_contrast.derived_text(),
+           win.train_min_edge_len.derived_text(), win.train_max_points.derived_text(),
+           win.search_score.derived_text(), win.search_min_contrast.derived_text())
+    want = (f"{info_a['levels']} 层", f"{info_a['min_contrast']:.1f} (自动)",
+            f"{info_a['min_edge_len']} px (自动)", str(info_a['max_points_l0']),
+            f"{info_a['suggest_min_score'] * 100.0:.0f}%{robust_sfx}",
+            f"{info_a['search_min_contrast']:.2f}")
+    check(all(g == w for g, w in zip(got, want)),
+          f"训练成功后推导值显示位刷新: 层数='{got[0]}' 对比度='{got[1]}' 边缘段='{got[2]}' "
+          f"点上限='{got[3]}' 建议分='{got[4]}' 搜索阈值='{got[5]}' (期望 {want})")
+    check(win.train_levels.auto_check.isChecked() and win.train_min_contrast.auto_check.isChecked()
+          and win.search_min_contrast.auto_check.isChecked(),
+          "推导值回填不改变「自动」勾选状态 (0 仍表示自动)")
+    check(win.collect_train_params()["min_contrast"] == 0.0 and win.collect_match_params()["search_min_contrast"] == 0.0,
+          "回填后 collect 与原值往返一致 (自动项仍为 0)")
 
     # ---------- 3. 回归: 原图自匹配 ----------
     print("\n[3] 原图自匹配 (用户报告的缺陷)")
@@ -135,6 +156,12 @@ def main():
     app.processEvents()
     r = win.match_results
     check(len(r) == 1 and r[0]["score"] > 0.6, f"场景匹配命中 ({win.status_msg.text()})")
+    scene_score = r[0]["score"]
+    thr_after = matcher.get_template_info("零件A")["search_min_contrast"]
+    check(1.0 <= thr_after <= 4.0,
+          f"匹配后搜索侧阈值显示为本次实际推导值 (实际 {thr_after:.2f}, 在 [1,4] 内)")
+    check(win.search_min_contrast.derived_text() == f"{thr_after:.2f}",
+          f"匹配完成后推导值显示位同步刷新 ('{win.search_min_contrast.derived_text()}')")
     headers = [win.results_table.horizontalHeaderItem(c).text()
                for c in range(win.results_table.columnCount())]
     check("极性" in headers and "极性一致率" in headers and "ICP内点率" in headers and "NCC" in headers,
@@ -154,7 +181,8 @@ def main():
     r_in = win.match_results
     check(len(r_in) == 1 and abs(r_in[0]["x"] - r[0]["x"]) < 2,
           "匹配 ROI 只含目标中心: 仍命中 (目标本体可以跨出区域)")
-    check(abs(r_in[0]["score"] - 0.9752) < 1e-3, "搜索区域不屏蔽梯度: 得分与不限定时一致")
+    check(abs(r_in[0]["score"] - scene_score) < 1e-6,
+          "搜索区域不屏蔽梯度: 得分与不限定区域时一致")
     win.set_match_roi(QRect(0, 0, 150, 150))                    # 远离目标
     win.match_template()
     check(win.match_results == [], "匹配 ROI 远离目标: 无结果")
@@ -192,12 +220,18 @@ def main():
     check(win.tabs.currentIndex() == 0 and win.canvas_kind == "train"
           and win.roi_rect.getRect() == roi and win.collect_train_params()["polarity"] == 1,
           "参数回填: 回到训练页, ROI 与参数 = 该模板的")
+    check(win.train_min_contrast.derived_text() != "" and win.search_min_contrast.derived_text() != "",
+          "参数回填后推导值显示位刷新")
     win.delete_selected_templates()
     check(matcher.get_loaded_class_ids() == [] and win.template_list_widget.count() == 0,
           "删除选中: 句柄与列表同步清空")
+    check(win.train_levels.derived_text() == "" and win.search_min_contrast.derived_text() == "",
+          "无选中模板时推导值显示位为空")
     cid = win._load_template_file(base)
     win.template_list_widget.item(0).setSelected(True)
     check(cid == "零件A" and matcher.get_loaded_class_ids() == ["零件A"], "从 tpl.json 载入模板")
+    check(win.train_min_contrast.derived_text() != "" and win.search_min_contrast.derived_text() == "1.50",
+          "加载模板后推导值显示刷新 (搜索侧阈值 = 训练后未匹配的内部回退 1.5)")
     win.reuse_selected_template_params()
     h, w = win.train_image.shape[:2]
     check((w, h) == (roi[2], roi[3]) and win.roi_rect.getRect() == (0, 0, roi[2], roi[3]),

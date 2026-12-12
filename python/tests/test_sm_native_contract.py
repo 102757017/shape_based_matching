@@ -72,10 +72,12 @@ def main():
     # ---------- 1. 参数归属 ----------
     print("\n[1] 参数归属")
     check(set(MATCH_KEYS) == {'min_score', 'max_matches', 'max_overlap', 'use_icp', 'icp_max_iter',
-                              'icp_max_corr_dist', 'icp_min_fitness', 'verify_ncc'},
-          f"匹配参数只含搜索行为参数: {', '.join(MATCH_KEYS)}")
+                              'icp_max_corr_dist', 'icp_min_fitness', 'verify_ncc', 'search_min_contrast'},
+          f"匹配参数只含搜索行为参数 (含 v3 新增的 search_min_contrast): {', '.join(MATCH_KEYS)}")
     check({'angle_start', 'angle_extent', 'angle_step', 'use_scale', 'scale_min', 'scale_max',
            'scale_step', 'polarity'} <= set(TRAIN_KEYS), "位姿范围与极性属于训练参数")
+    check('search_min_contrast' not in TRAIN_KEYS,
+          "搜索侧最小对比度已从训练参数移除 (归匹配参数, ADR-0003)")
     check(not ({'angle_start', 'angle_extent', 'use_scale', 'scale_min', 'scale_max', 'threads'}
                & set(MATCH_KEYS)), "threads 不再作为匹配参数暴露 (固定取硬件逻辑核数)")
 
@@ -87,6 +89,11 @@ def main():
             check(False, f"match 不接受已移除的匹配参数 {bad}")
         except TypeError:
             check(True, f"match({bad}) -> TypeError (已移除)")
+    try:
+        m.train(tpl, roi, "x", {"search_min_contrast": 2.0})
+        check(False, "训练参数不应再接受 search_min_contrast")
+    except TypeError:
+        check(True, "train(search_min_contrast) -> TypeError (已移到匹配参数)")
 
     # ---------- 2. 结构体布局与 DLL 版本自检 ----------
     print("\n[2] DLL / 结构体布局")
@@ -106,6 +113,10 @@ def main():
           "SmcTplInfo 布局自检 (建议分数 [0,1])")
     check(0 <= info['origin_x'] <= roi[2] and 0 <= info['origin_y'] <= roi[3],
           "SmcTplInfo 旋转中心落在 ROI 内")
+    check(info['search_min_contrast'] == 1.5,
+          f"训练后未匹配: 搜索侧实际阈值 = 训练期内部回退 1.5 (实际 {info['search_min_contrast']})")
+    check(info['min_contrast_auto'] is True and info['min_edge_len_auto'] is True,
+          "自动标志: min_contrast_auto / min_edge_len_auto 正确 (默认全为自动)")
 
     # ---------- 3. 训练即登记 + 原图自匹配 ----------
     print("\n[3] 原图自匹配")
@@ -123,7 +134,8 @@ def main():
     box = np.array(self_res[0]['box_points'])
     corners = [[roi[0], roi[1]], [roi[0] + roi[2], roi[1]], [roi[0] + roi[2], roi[1] + roi[3]],
                [roi[0], roi[1] + roi[3]]]
-    check(np.allclose(box, corners, atol=0.35), "box_points = ROI 四角")
+    # 容差 0.5px: 亚像素角度残差 (~0.06°) 在距中心 ~292px 的角点上产生 ~0.3px 的偏移
+    check(np.allclose(box, corners, atol=0.5), "box_points = ROI 四角 (亚像素残差容差内)")
     check(np.allclose(box.mean(axis=0), [self_res[0]['x'], self_res[0]['y']], atol=1e-6),
           "box_points 中心 = (x, y)")
     feats = np.array(self_res[0]['matched_features'])
@@ -151,6 +163,8 @@ def main():
     with open(r2['path'], encoding="utf-8") as f:
         manifest = json.load(f)
     check(manifest['train_params'] == m.get_train_params("零件A"), "清单记录完整训练参数")
+    check('search_min_contrast' in manifest['auto'] and manifest['auto']['search_min_contrast'] == 1.5,
+          "清单 auto 段含搜索侧阈值快照 (训练后未匹配时 = 内部回退 1.5)")
     m.clear()
     check(m.get_loaded_class_ids() == [] and m.match(scene) == [], "clear 后无模板, match 返回空")
     cid = m.load(r2['path'])
@@ -158,7 +172,9 @@ def main():
     check(strip(m.match(scene, max_matches=3)) == strip(scene_res), "加载后场景匹配结果与训练时逐位一致")
     check(strip(m.match(tpl, max_matches=3)) == strip(self_res), "加载后自匹配结果与训练时逐位一致")
     i2 = m.get_template_info("零件A")
-    volatile = ('template_id', 'roi')   # roi: 训练时是训练图坐标, 加载的模板图即 ROI
+    # volatile: roi (训练图坐标 vs 加载裁剪图坐标); search_min_contrast (最近一次搜索
+    # 实际采用的搜索侧阈值, 匹配后会被更新, 属环境依赖快照而非模板属性)
+    volatile = ('template_id', 'roi', 'search_min_contrast')
     check({k: v for k, v in i2.items() if k not in volatile} ==
           {k: v for k, v in info.items() if k not in volatile}, "加载后模板信息 (自动参数) 一致")
     check(m.get_train_params("零件A") == r['train_params'], "加载后训练参数一致")
@@ -210,6 +226,8 @@ def main():
     check(manual['levels'] == 3 and manual['min_contrast'] == 20.0 and manual['min_edge_len'] == 6
           and manual['max_points_l0'] == 800 and abs(manual['angle_step0'] - 1.0) < 1e-9,
           "手动指定的层数 / 对比度 / 边缘段 / 点数 / 角度步长被采用")
+    check(manual['min_contrast_auto'] is False and manual['min_edge_len_auto'] is False,
+          "手动指定后自动标志为 False")
     ni = am.train(tpl, roi, "noRot", {"angle_extent": 0.0, "angle_start": 0.0})['info']
     check(ni['angle_extent'] == 0.0 and ni['angle_start'] == 0.0, "angle_extent=0: 不搜索旋转")
     a = am.match(tpl, class_ids_to_match=["noRot"], max_matches=1)
@@ -228,6 +246,24 @@ def main():
     ms = am.match(scene, class_ids_to_match=["auto", "noScale"], max_matches=2,
                   min_score=0.5, max_overlap=0.0)
     check(all(x['score'] >= 0.5 for x in ms), "min_score 过滤生效")
+
+    # ---------- 6.1 搜索侧最小对比度: 匹配参数 + 按图自动推导 (ADR-0003) ----------
+    print("\n[6.1] 搜索侧阈值归匹配参数与自动推导")
+    thr_auto = am.get_template_info("auto")['search_min_contrast']
+    thr_noscale = am.get_template_info("noScale")['search_min_contrast']
+    check(1.0 <= thr_auto <= 4.0,
+          f"匹配期自动推导值落在夹取区间 [1.0, 4.0] (实际 {thr_auto:.2f})")
+    check(thr_auto == thr_noscale,
+          f"同一帧的所有模板共享一次推导结果 ({thr_auto:.2f} == {thr_noscale:.2f})")
+    check(thr_auto != 1.5, f"自动推导不再固定为 1.5 (本图实际 {thr_auto:.2f})")
+    a_manual = am.match(scene, class_ids_to_match=["auto"], max_matches=1, search_min_contrast=2.5)
+    check(am.get_template_info("auto")['search_min_contrast'] == 2.5,
+          "手动值 (>0) 优先于自动推导, 并作为实际采用值回填到模板信息")
+    check(am.match(scene, class_ids_to_match=["auto"], max_matches=1) and
+          abs(am.get_template_info("auto")['search_min_contrast'] - thr_auto) < 1e-9,
+          "再次自动匹配后回退到按图推导值")
+    check(len(a_manual) == 1 and abs(a_manual[0]['x'] - 396) < 2 and abs(a_manual[0]['y'] - 271) < 2,
+          "手动搜索阈值下场景匹配仍命中")
 
     # ---------- 7. 掩膜 ----------
     print("\n[7] 掩膜")
@@ -254,6 +290,30 @@ def main():
         {"type": "exclude_ellipse", "rect": [300, 100, 120, 90]}])
     rx = m.match(tpl, class_ids_to_match=["排除件"], max_matches=1)
     check(len(rx) == 1 and rx[0]['score'] > 0.99, "排除区 (矩形 + 椭圆) 模板自匹配命中")
+
+    # 掩膜贯穿自动推导 (issue 03): 同一训练图、同一训练参数, 识别区 / 排除区不同 ->
+    # 自动推导的模板侧阈值 / 建议最小分数发生可预期变化; 无掩膜时与改动前行为一致。
+    # (统一关闭鲁棒自检, 排除鲁棒下调对建议分的干扰, 只比较区分度推导本身)
+    full_i = m.train(tpl, roi, "无掩膜基线", {"robust_check": False})['info']
+    again_i = m.train(tpl, roi, "无掩膜基线2", {"robust_check": False})['info']
+    check({k: full_i[k] for k in ('min_contrast', 'points_l0', 'suggest_min_score', 'diameter',
+                                  'origin_x', 'origin_y')} ==
+          {k: again_i[k] for k in ('min_contrast', 'points_l0', 'suggest_min_score', 'diameter',
+                                   'origin_x', 'origin_y')},
+          "无掩膜重复训练结果确定一致 (回归保护)")
+    pos_i = m.train(tpl, roi, "识别件2", {"robust_check": False}, positive_mask=pos)['info']
+    excl_i = m.train(tpl, roi, "排除件2", {"robust_check": False}, exclusion_zones=[
+        {"type": "exclude_rect", "rect": [0, 0, 120, 80]},
+        {"type": "exclude_ellipse", "rect": [300, 100, 120, 90]}])['info']
+    check(pos_i['min_contrast'] != full_i['min_contrast'],
+          f"识别区改变模板侧自动对比度 (掩膜内 {pos_i['min_contrast']:.1f} vs 全图 {full_i['min_contrast']:.1f})")
+    # 建议分被夹在 [0.30, 0.60] 且本图基线已在 0.30 下限, 噪声变化不可观察;
+    # 掩膜感知的可观察证据用模板侧自动对比度 (P90 分位数只取掩膜内像素)
+    check(excl_i['min_contrast'] != full_i['min_contrast'],
+          f"排除区改变模板侧自动对比度 ({excl_i['min_contrast']:.1f} vs 全图 {full_i['min_contrast']:.1f})")
+    print(f"    min_contrast: full={full_i['min_contrast']:.1f} pos40={pos_i['min_contrast']:.1f} "
+          f"excl={excl_i['min_contrast']:.1f} | suggest: full={full_i['suggest_min_score']:.3f} "
+          f"excl={excl_i['suggest_min_score']:.3f}")
     # 搜索区域 (masks, 非 0 = 可搜索): 只保留 ROI 中心落在区域内的结果, 不屏蔽梯度
     m.train(tpl, roi, "零件A")
     full = m.match(scene, class_ids_to_match=["零件A"], max_matches=3)

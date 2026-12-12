@@ -62,7 +62,9 @@ static MatcherParams smcTplToParams(const SmcTplParams* p) {
     mp.scaleStep = p->scale_step;
     mp.polarity = p->polarity;
     mp.minContrast = p->min_contrast;
-    mp.searchMinContrast = p->search_min_contrast;
+    mp.searchMinContrast = 0;   // SmcTplParams.search_min_contrast 自 v3 废弃 (ADR-0003):
+                                // 不再参与匹配; 搜索侧阈值改由 SmcMatchParams 提供。
+                                // 建模期区分度/鲁棒自检在内核内用固定回退值 1.5。
     mp.minEdgeLen = p->min_edge_len;   // <=0 = 自动
     mp.maxPointsL0 = p->max_points_l0 > 0
                          ? p->max_points_l0
@@ -84,6 +86,7 @@ static MultiMatchParams smcMatchToParams(const SmcMatchParams* p) {
     mp.icpMinFitness = p->icp_min_fitness;   // 0 = 内核默认 (0.70)
     mp.verifyNCC = p->verify_ncc != 0;
     mp.dysmAsRegion = p->dysm_as_region != 0;
+    mp.searchMinContrast = p->search_min_contrast;   // v3: 0 = 自动按搜索图推导
     return mp;
 }
 
@@ -213,6 +216,10 @@ int smc_get_template_info(const smc_matcher* m, int template_id, SmcTplInfo* out
     out->polarity = rep.polarity;
     out->origin_x = st->mm.get(template_id)->rotationOriginX();
     out->origin_y = st->mm.get(template_id)->rotationOriginY();
+    /* v3 末尾追加字段 (前面字段偏移不变) */
+    out->search_min_contrast = rep.searchMinContrast;
+    out->min_contrast_auto = rep.minContrastAuto ? 1 : 0;
+    out->min_edge_len_auto = rep.minEdgeLenAuto ? 1 : 0;
     std::strncpy(out->name, name.c_str(), sizeof(out->name) - 1);
     return SM_OK;
 }

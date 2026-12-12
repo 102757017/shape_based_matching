@@ -112,16 +112,19 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
         for (const Entry& e : entries_) sel.push_back(&e);
     }
 
-    // 2) 共享搜索缓冲: 层数/最大半径/搜索阈值 取所有参与模板的最宽松组合
+    // 2) 共享搜索缓冲: 层数/最大半径取所有参与模板的最宽松组合;
+    //    搜索侧阈值归匹配参数 (ADR-0003): 手动值 (>0) 直接用, 否则按当前搜索图
+    //    自动推导一次, 同帧所有模板共享。旧模板参数 MatcherParams::searchMinContrast
+    //    已废弃, 不再参与。
     int Lmax = 0;
     double maxR0 = 0;
-    float searchThr = 1e9f;
     for (const Entry* e : sel) {
         Lmax = std::max(Lmax, e->sm->numLevels());
         maxR0 = std::max(maxR0, e->diameter * 0.5);
-        const float st = e->tp.searchMinContrast > 0 ? (float)e->tp.searchMinContrast : 1.5f;
-        searchThr = std::min(searchThr, st);
     }
+    const float searchThr = (MP.searchMinContrast > 0)
+                                ? (float)MP.searchMinContrast
+                                : inferSearchMinContrast(search);
     PreparedSearch ps;
     // dysm 两种语义: 屏蔽区域 (默认) 进梯度场; 搜索区域不屏蔽梯度, 只限制结果位置
     prepareSearch(search, Lmax, maxR0, searchThr, (dysm && !MP.dysmAsRegion) ? dysm : nullptr, ps);
@@ -131,6 +134,8 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
     std::vector<ScoredMatch> all;
     all.reserve(sel.size() * (size_t)std::max(1, MP.maxMatches));
     for (const Entry* e : sel) {
+        // 实际采用的搜索侧阈值写入模板报告, 供模板信息查询/界面回填 (ADR-0003)
+        e->sm->noteSearchMinContrast(searchThr);
         // 匹配期只覆盖搜索行为参数; 角度/缩放范围与极性沿用各模板的训练参数
         MatcherParams fp = e->tp;
         fp.minScore = MP.minScore;
@@ -252,9 +257,11 @@ bool MultiMatcher::refineIcp(int tplId, const Image8& search, ScoredMatch& s,
     if (!e) return false;
     MultiMatchParams MP;
     if (p) MP = *p;
-    // 场景: 原图层强边缘点
+    // 场景: 原图层强边缘点 (强边缘阈值 = 搜索侧阈值 x3, 复用同一推导, 不单独暴露参数)
     Image32f f0 = toFloat(search);
-    const float st = e->tp.searchMinContrast > 0 ? (float)e->tp.searchMinContrast : 1.5f;
+    const float st = MP.searchMinContrast > 0
+                         ? (float)MP.searchMinContrast
+                         : inferSearchMinContrast(search);
     EdgePointSet spts = cannyPoints(f0, st * 3.0f, 3);
     const double mcd = MP.icpMaxCorrDist > 0
                            ? MP.icpMaxCorrDist

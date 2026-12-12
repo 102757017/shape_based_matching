@@ -29,6 +29,12 @@ struct MultiMatchParams {
     int    maxMatches = 1;
     double maxOverlap = 0.25;      // 中心距 < maxOverlap*直径 且角度差<15° 抑制
 
+    // 搜索侧最小对比度 (搜索图梯度清零阈值; ADR-0003 起归匹配参数):
+    //   0 = 自动: 按当前搜索图第 0 层 σ=1 平滑梯度幅值 P40×1.5 推导, 夹在 [1.0,4.0],
+    //       同一帧的所有模板共享一次推导结果; 手动值 (>0) 优先。
+    //   旧模板参数 MatcherParams::searchMinContrast 已废弃, 不再参与匹配。
+    double searchMinContrast = 0;
+
     // ICP 位姿精化 (icp_refined 风格)
     bool   useIcp = false;
     int    icpMaxIter = 20;

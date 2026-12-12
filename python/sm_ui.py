@@ -5,9 +5,11 @@
   模板训练页 —— 模板参数: 决定"模板长什么样、能匹配哪些位姿", 改动后需重新训练。
       位姿搜索范围 (角度范围 / 角度步长 / 缩放范围 / 缩放步长) 与极性 (相同 / 任意 / 相反);
       匹配模式 (高精度 / 快速)、金字塔层数、最小对比度、最短边缘段、特征点数上限、
-      搜索侧最小对比度、鲁棒性自检。数值项勾选"自动"= 0, 由内核按模板图推导。
+      鲁棒性自检。数值项勾选"自动"= 0, 由内核按模板图推导; 推导出的实际值以只读
+      形式显示在控件旁 (训练成功 / 参数回填 / 选中模板 / 加载模板后刷新)。
   模板匹配页 —— 匹配参数: 只影响本次搜索, 不改模板。
-      最小分数 / 最大匹配数 / 最大重叠率 / ICP 位姿精化 / NCC 回投验证。
+      最小分数 / 搜索侧最小对比度 (0 = 自动按当前测试图梯度分位数推导, ADR-0003) /
+      最大匹配数 / 最大重叠率 / ICP 位姿精化 / NCC 回投验证。
       角度与缩放范围属于模板参数, 匹配期不再重复指定。
 """
 
@@ -590,7 +592,9 @@ class ZoomableROIImageLabel(QLabel):
 
 
 class AutoParamEdit(QWidget):
-    """「自动」勾选框 + 数值框: 勾选 = 0 (交内核按模板自动推导), 取消勾选 = 用数值框的值。"""
+    """「自动」勾选框 + 数值框 + 只读推导值显示位:
+    勾选 = 0 (交内核按模板自动推导), 取消勾选 = 用数值框的值;
+    set_derived() 显示内核实际推导出的数值 (只读, 不改变勾选框 / 数值框语义)。"""
 
     def __init__(self, lo, hi, manual_default, decimals=0, step=1.0, suffix='', tip='', parent=None):
         super().__init__(parent)
@@ -609,11 +613,16 @@ class AutoParamEdit(QWidget):
             self.spin.setToolTip(tip)
         self.auto_check.toggled.connect(lambda on: self.spin.setEnabled(not on))
         self.auto_check.setChecked(True)
+        self.derived_label = QLabel("")
+        self.derived_label.setStyleSheet("color: #2a8a6b;")
+        self.derived_label.setToolTip("内核实际推导出的数值 (只读); 重新训练 / 参数回填 / 选中模板后刷新")
+        self.derived_label.hide()
         lay = QHBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
         lay.addWidget(self.auto_check)
         lay.addWidget(self.spin, 1)
+        lay.addWidget(self.derived_label)
 
     def value(self):
         """0 = 自动; 否则为数值框的值 (整数框返回 int, 小数框返回 float)。"""
@@ -623,6 +632,21 @@ class AutoParamEdit(QWidget):
         self.auto_check.setChecked(v == 0)
         if v != 0:
             self.spin.setValue(v)
+
+    def set_derived(self, text):
+        """只读'推导值'显示位: text 为空/None 时隐藏。只改显示, 不改勾选 / 数值语义。"""
+        if text is None or text == "":
+            self.derived_label.clear()
+            self.derived_label.hide()
+        else:
+            self.derived_label.setText(f"→ {text}")
+            self.derived_label.show()
+
+    def derived_text(self):
+        """当前推导值显示文本 (未设置时返回空串), 供契约测试断言。
+        不依赖 isVisible: 控件所在页可能处于隐藏 Tab。"""
+        t = self.derived_label.text()
+        return t[2:] if t else ""
 
 
 class TemplateMatchingApp(QMainWindow):
@@ -1084,9 +1108,6 @@ class TemplateMatchingApp(QMainWindow):
         self.train_max_points = AutoParamEdit(50, 20000, 2200, step=100, tip=
             "第 0 层最多保留的特征点数 (按梯度幅值取强者);\n"
             "自动 = 高精度匹配 2200 / 快速匹配 1200")
-        self.train_search_min_contrast = AutoParamEdit(0.1, 255.0, 1.5, decimals=1, tip=
-            "搜索图侧阈值: 梯度幅值低于该值的像素不参与评分;\n"
-            "自动 = 1.5。调高可压制背景弱纹理噪声, 调低适配低对比度场景")
         self.train_robust_check = QCheckBox("启用")
         self.train_robust_check.setChecked(True)
         self.train_robust_check.setToolTip(
@@ -1099,7 +1120,6 @@ class TemplateMatchingApp(QMainWindow):
         feat_layout.addRow("最小对比度:", self.train_min_contrast)
         feat_layout.addRow("最短边缘段:", self.train_min_edge_len)
         feat_layout.addRow("特征点数上限:", self.train_max_points)
-        feat_layout.addRow("搜索侧最小对比度:", self.train_search_min_contrast)
         feat_layout.addRow("鲁棒性自检:", self.train_robust_check)
         layout.addWidget(feat_group)
 
@@ -1264,6 +1284,11 @@ class TemplateMatchingApp(QMainWindow):
         self.search_score = AutoParamEdit(1, 100, 50, suffix=" %", tip=
             "相似度得分低于该值的候选丢弃 (%);\n"
             "自动 = 各模板建模时由区分度分析给出的建议最小分数 (见模板信息)")
+        self.search_min_contrast = AutoParamEdit(0.1, 255.0, 1.5, decimals=1, tip=
+            "搜索图侧阈值: 梯度幅值低于该值的像素不参与评分;\n"
+            "自动 = 按当前测试图第 0 层梯度分位数推导 (夹在 1.0~4.0, 噪声大的图自动抬高,\n"
+            "弱光图自动降低, 同帧所有模板共享); 手动值优先。\n"
+            "属匹配参数: 每次搜索可独立调整, 无需重训模板")
         self.search_num_matches = QSpinBox()
         self.search_num_matches.setRange(1, 1000)
         self.search_num_matches.setValue(1)
@@ -1300,6 +1325,7 @@ class TemplateMatchingApp(QMainWindow):
         self.result_font_size.setToolTip("结果图上类别/得分标注的字号 (类似 C# 工具的「显示字号」)")
 
         search_layout.addRow("最小分数:", self.search_score)
+        search_layout.addRow("搜索侧最小对比度:", self.search_min_contrast)
         search_layout.addRow("最大匹配数:", self.search_num_matches)
         search_layout.addRow("最大重叠率:", self.max_overlap_spinbox)
         search_layout.addRow("ICP 位姿精化:", self.enable_icp_checkbox)
@@ -1484,6 +1510,7 @@ class TemplateMatchingApp(QMainWindow):
         self._register_entry(class_id, path, self.matcher.get_train_params(class_id),
                              roi=(0, 0, w, h), train_image=cv2.cvtColor(crop, cv2.COLOR_GRAY2BGR),
                              positive_mask=None if mask is None else mask.copy())
+        self._show_train_report(class_id)   # 加载模板后同样刷新推导值显示 (ADR-0003)
         return class_id
 
     def _format_train_params(self, p):
@@ -1503,10 +1530,44 @@ class TemplateMatchingApp(QMainWindow):
                  "高精度" if p['precise'] else "快速"]
         named = (('angle_step', "角度步长 %.3g°"), ('scale_step', "缩放步长 %.4g"),
                  ('num_levels', "层数 %d"), ('min_contrast', "对比度 %.3g"),
-                 ('min_edge_len', "边缘段 %dpx"), ('max_points', "特征点 %d"),
-                 ('search_min_contrast', "搜索对比度 %.3g"))
+                 ('min_edge_len', "边缘段 %dpx"), ('max_points', "特征点 %d"))
         parts += [fmt % p[key] for key, fmt in named if p.get(key)]
         return " | ".join(parts)
+
+    # 推导值显示位: 控件 -> (取值函数, 格式)。角度 / 缩放范围是"区间"而非单点数值,
+    # 不在推导值里 (走模板信息/范围查询); 0 仍表示自动, 勾选状态不会被回填改变。
+    _DERIVED_SPECS = None      # __init__ 后填充 (需要控件已创建)
+
+    def _derived_specs(self):
+        if self._DERIVED_SPECS is None:
+            self._DERIVED_SPECS = (
+                (self.train_levels,      lambda i: f"{i['levels']} 层"),
+                (self.train_angle_step,  lambda i: f"{i['angle_step0']:.3g}°"),
+                (self.train_scale_step,  lambda i: f"{i['scale_step0']:.4g}"),
+                (self.train_min_contrast, lambda i: f"{i['min_contrast']:.1f}"
+                                                 + (" (自动)" if i['min_contrast_auto'] else "")),
+                (self.train_min_edge_len, lambda i: f"{i['min_edge_len']} px"
+                                                 + (" (自动)" if i['min_edge_len_auto'] else "")),
+                (self.train_max_points,  lambda i: f"{i['max_points_l0']}"),
+                (self.search_score,      lambda i: f"{i['suggest_min_score'] * 100.0:.0f}%"
+                                                 + (f" (鲁棒 {i['robust_score']:.2f})" if i['robust_score'] >= 0 else "")),
+                (self.search_min_contrast, lambda i: f"{i['search_min_contrast']:.2f}"),
+            )
+        return self._DERIVED_SPECS
+
+    def _update_derived(self, class_id):
+        """把内核实际推导出的数值回填到各「自动」控件的只读显示位。
+
+        刷新点: 训练成功 / 「参数回填」 / 模板列表选中变化 / 加载模板 / 匹配后
+        (搜索侧阈值随每次搜索刷新为实际采用值)。只改显示, 不改勾选 / 数值语义。"""
+        try:
+            info = self.matcher.get_template_info(class_id)
+        except (KeyError, RuntimeError):
+            for w, _fmt in self._derived_specs():
+                w.set_derived(None)
+            return
+        for w, fmt in self._derived_specs():
+            w.set_derived(fmt(info))
 
     def _show_train_report(self, class_id):
         """「⑥ 模板信息」: 内核建模后实际采用的参数 (自动项的推导结果)。"""
@@ -1523,8 +1584,10 @@ class TemplateMatchingApp(QMainWindow):
             f"最小对比度 {info['min_contrast']:.1f} | 最短边缘段 {info['min_edge_len']} px"
             f" | 第 0 层特征点 {info['points_l0']} / 上限 {info['max_points_l0']}\n"
             f"模型直径 {info['diameter']:.0f} px | 极性 {POLARITY_NAMES.get(info['polarity'], '?')}\n"
+            f"搜索侧阈值 {info['search_min_contrast']:.2f} (最近一次搜索实际采用; 训练后未匹配时 = 内部回退 1.5)\n"
             f"建议最小分数 {info['suggest_min_score'] * 100.0:.0f}% | 鲁棒分 {info['robust_score']:.3f}"
             + ("" if info['robust_score'] >= 0 else " (未计算)"))
+        self._update_derived(class_id)   # 同步刷新各「自动」控件的推导值显示位
 
     def _push_entry_params(self, class_id, switch_tab=False):
         """把某条模板的训练参数 / 训练图 / ROI / 涂抹铺回训练面板 (「参数回填」按钮入口)。"""
@@ -1556,6 +1619,8 @@ class TemplateMatchingApp(QMainWindow):
         items = self.template_list_widget.selectedItems()
         if not items:
             self.template_info_label.setText("未选择模板 (匹配全部类别)")
+            for w, _fmt in self._derived_specs():
+                w.set_derived(None)   # 无选中模板: 推导值显示一并清空
             return
         class_id = items[0].text()
         parts = [f"类别: {class_id}"]
@@ -1569,6 +1634,7 @@ class TemplateMatchingApp(QMainWindow):
         except KeyError:
             pass
         self.template_info_label.setText("\n".join(parts))
+        self._update_derived(class_id)   # 模板选中变化: 刷新推导值显示 (ADR-0003)
 
     def reuse_selected_template_params(self):
         """按钮入口：切到训练面板并回填选中模板的参数。"""
@@ -1869,6 +1935,7 @@ class TemplateMatchingApp(QMainWindow):
             results = self.matcher.match(
                 self.test_image, selected_classes or None, masks=match_mask,
                 min_score=self.search_score.value() / 100.0,
+                search_min_contrast=self.search_min_contrast.value(),
                 max_matches=self.search_num_matches.value(),
                 max_overlap=self.max_overlap_spinbox.value(),
                 use_icp=self.enable_icp_checkbox.isChecked(),
@@ -1884,8 +1951,12 @@ class TemplateMatchingApp(QMainWindow):
             self.current_cv_image = display_img; self.display_image(self.current_cv_image)
             self.canvas_kind = 'test'
             self.populate_results_table(results)
-            if results: self.update_status(f"匹配完成, 找到 {len(results)} 个目标", "success")
-            else: self.update_status("未找到匹配目标", "success")
+            if results:
+                # 匹配完成后, 把本次搜索实际采用的搜索侧阈值刷到推导值显示位 (ADR-0003)
+                self._update_derived(results[0]['class_id'])
+                self.update_status(f"匹配完成, 找到 {len(results)} 个目标", "success")
+            else:
+                self.update_status("未找到匹配目标", "success")
         except Exception as e:
             traceback.print_exc(); self.update_status(f"匹配失败: {e}", "fail")
         finally: self.stop_timer()
@@ -1952,7 +2023,10 @@ class TemplateMatchingApp(QMainWindow):
     # ==================================================================
 
     def collect_train_params(self):
-        """训练面板当前值 -> ShapeMatcher.train 的训练参数字典 (勾选「自动」的项为 0)。"""
+        """训练面板当前值 -> ShapeMatcher.train 的训练参数字典 (勾选「自动」的项为 0)。
+
+        搜索侧最小对比度不在此处: 自 ADR-0003 起属匹配参数 (见 collect_match_params
+        与匹配页的 search_min_contrast 控件)。"""
         mode = self.train_angle_mode.currentData()
         return {
             'num_levels': self.train_levels.value(),
@@ -1965,11 +2039,16 @@ class TemplateMatchingApp(QMainWindow):
             'scale_step': self.train_scale_step.value(),
             'polarity': self.train_polarity.currentData(),
             'min_contrast': self.train_min_contrast.value(),
-            'search_min_contrast': self.train_search_min_contrast.value(),
             'min_edge_len': self.train_min_edge_len.value(),
             'max_points': self.train_max_points.value(),
             'precise': self.train_precise.currentData(),
             'robust_check': self.train_robust_check.isChecked(),
+        }
+
+    def collect_match_params(self):
+        """匹配页当前值 -> ShapeMatcher.match 的匹配参数字典 (勾选「自动」的项为 0)。"""
+        return {
+            'search_min_contrast': self.search_min_contrast.value(),
         }
 
     def set_train_params(self, p):
@@ -1989,7 +2068,6 @@ class TemplateMatchingApp(QMainWindow):
         self.train_min_contrast.set_value(p['min_contrast'])
         self.train_min_edge_len.set_value(p['min_edge_len'])
         self.train_max_points.set_value(p['max_points'])
-        self.train_search_min_contrast.set_value(p['search_min_contrast'])
         self.train_precise.setCurrentIndex(self.train_precise.findData(bool(p['precise'])))
         self.train_robust_check.setChecked(bool(p['robust_check']))
         self._update_pose_enabled()

@@ -1267,6 +1267,22 @@ SBM_API int sbm_match(void* handle, const sbm_image_t* image, double score_thres
         MP.maxOverlap = 0.35;          // 仅去掉 1~2px 网格近重复, 保留相邻真目标
         MP.verifyNCC = false;
         MP.useIcp = false;             // ICP 在 NMS/截断后逐结果精化 (与上游顺序一致)
+        // 搜索侧最小对比度 (v3 起归匹配参数, ADR-0003): 沿用上游 weak_thresh 语义 ——
+        // 手动值 (>0) 取参与类别中的最小者 (与旧"取最宽松组合"一致);
+        // 全部自动 (weak<=0) 时传 0, 交内核按当前搜索图自动推导。
+        {
+            bool anyAuto = false;
+            double weakMin = 0;
+            for (int tid : tplIds) {
+                auto cit = std::find_if(h->classes.begin(), h->classes.end(),
+                                        [&](const auto& kv) { return kv.second->tplId == tid; });
+                if (cit == h->classes.end() || cit->second->weak <= 0) { anyAuto = true; continue; }
+                const double w = cit->second->weak / kThrScale;
+                weakMin = (weakMin > 0) ? std::min(weakMin, w) : w;
+            }
+            const double fallback = anyAuto ? 1.5 : 1e9;   // 旧内核对自动类别固定回退 1.5
+            MP.searchMinContrast = (weakMin > 0) ? std::min(weakMin, fallback) : 0.0;
+        }
 
         std::string err;
         std::vector<ScoredMatch> raw = h->mm.match(gray, dysm.empty() ? nullptr : &dysm,
@@ -1407,6 +1423,7 @@ SBM_API int sbm_match(void* handle, const sbm_image_t* image, double score_thres
         if (use_refine) {
             MultiMatchParams IP;
             IP.useIcp = true;
+            IP.searchMinContrast = MP.searchMinContrast;   // 复用同一搜索侧阈值 (ADR-0003)
             for (int idx : keep) h->mm.refineIcp(raw[idx].tplId, gray, raw[idx], &IP);
         }
         // ---- min_fitness 过滤 (仅 use_refine 时生效, 与上游一致) ----

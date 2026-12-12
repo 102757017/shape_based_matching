@@ -52,8 +52,12 @@ struct MatcherParams {
     // ----- 特征提取 -----
     double minContrast    = 0.0;   // 最小对比度(模版侧特征点筛选, 梯度幅值门限)
                                     //   0 = 自动: 由模版梯度幅值分布自动计算 (VM 自动参数)
-    double searchMinContrast = 0.0; // 搜索侧梯度清零阈值; 0 = 自动(1.5)
-                                    //   弱光/离焦图像梯度天然偏弱, 搜索侧阈值应远低于模版侧
+    double searchMinContrast = 0.0; // [废弃, 仅保留给直接使用 find() 的 C++ 调用方]
+                                    //   搜索侧阈值已按 ADR-0003 归入匹配参数 (见 MultiMatchParams
+                                    //   ::searchMinContrast): 0 = 自动(按当前搜索图推导), 手动值优先。
+                                    //   本字段只在 ShapeMatcher::find()/verifyNCC 的独立路径生效
+                                    //   (0 = 内部固定回退 1.5, 建模期自检亦走该回退), 多模板/门面
+                                    //   路径不再读它。
     int    minEdgeLen     = 10;     // 最短边缘段长度(像素); <=0 = 自动
     int    maxPointsL0    = 2200;   // 第 0 层最大模型点数 (各层按 2.2^l 递减)
 
@@ -107,6 +111,10 @@ struct AutoParamReport {
     // 直接度量"模板是否过拟合到模板图独有的高光/锐边"——退化后仍能认出自己才算数。
     double robustScore = -1;          // -1 = 未计算
     bool   minScoreAdjusted = false;  // suggestMinScore 是否因鲁棒性不足而下调
+    // 搜索侧最小对比度实际值: 建模完成时为训练期内部回退值 1.5 (此时还没有真实搜索图,
+    // 见 ADR-0003); 每次经 MultiMatcher/preparedSearch 的搜索后更新为本次实际采用的值
+    // (手动匹配参数或按搜索图推导的结果), 供界面/调用方回填只读显示。
+    double searchMinContrast = 1.5;
 };
 
 // ---------------- 预处理搜索缓冲 (多模板共享) ----------------
@@ -117,15 +125,22 @@ struct PreparedSearch {
     std::vector<GradField> fields;  // 各层梯度场 (l>=1 已加零边界)
     std::vector<int> padOf;         // 各层 pad 宽度 (l=0 为 0)
     int L = 0;                      // 实际层数
+    float searchThr = 0;            // 本次实际采用的搜索侧阈值 (手动值或按图推导结果)
     // 搜索区域 (第 0 层, 同搜索图尺寸, 非 0 = 允许 ROI 中心落在该像素); 空 = 不限。
     // 只限制候选位置, 不屏蔽梯度 (区别于屏蔽区域 dysm)
     const Image8* region = nullptr;
 };
 
 // 构建共享搜索缓冲。maxR0 = 参与模板的最大半径 (直径/2), 决定各层 pad;
-// searchThr = 搜索侧梯度清零阈值; dysm = 搜索侧屏蔽区域 (可空)。
+// searchThr = 搜索侧梯度清零阈值 (调用方已解析: 手动值或 inferSearchMinContrast
+// 的推导结果); dysm = 搜索侧屏蔽区域 (可空)。实际采用值写入 out.searchThr。
 void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
                    const Image8* dysm, PreparedSearch& out);
+
+// 匹配期搜索侧最小对比度自动推导 (ADR-0003): 对搜索图第 0 层做 σ=1 平滑梯度幅值
+// 统计, 取低分位数 P40 乘系数 1.5, 夹在 [1.0, 4.0]。噪声大的图分位数高 -> 自动抬高,
+// 弱光图分位数低 -> 自动降低。直方图计数避免每帧对百万像素全排序的开销。
+float inferSearchMinContrast(const Image8& searchImg);
 
 // ---------------- 匹配器 ----------------
 class ShapeMatcher {
@@ -167,6 +182,10 @@ public:
     // ----- 信息访问 -----
     const AutoParamReport& autoReport() const;  // 模版自动参数报告
 
+    // 记录本次搜索实际采用的搜索侧阈值 (手动值或按图推导), 更新到自动参数报告的
+    // searchMinContrast 字段, 供模板信息查询/界面回填。const: 匹配路径均为 const。
+    void noteSearchMinContrast(double v) const;
+
     // 调试: 在指定金字塔层以指定位姿计算完整得分 (不早停), 用于诊断候选链
     //   level >=0: 该层得分 (位姿自动映射到该层); level=-1: 逐层打增并返回 L0 得分
     double debugScore(const Image8& search, double x, double y, double angleDeg, double scale,
@@ -177,6 +196,7 @@ public:
     int    numLevels() const;
     double angleStep0() const;             // 第 0 层角度步长 (度)
     double modelDiameter() const;          // 模型直径 (像素, 用于 NMS)
+    double lastSearchMinContrast() const;  // 最近一次搜索实际采用的搜索侧阈值 (无记录 = 0)
     const Image8& templateImage() const;   // 模版原图副本
     std::vector<std::pair<float, float>> levelPoints(int level) const;  // 调试: 某层特征点(ROI坐标)
 

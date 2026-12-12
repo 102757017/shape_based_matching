@@ -41,8 +41,18 @@ extern "C" {
  *     (v1 的 0=自动 无法表达"不搜索旋转");
  *   - SmcMatchParams 新增 dysm_as_region (搜索区域语义), icp_min_fitness 的默认值
  *     改为与内核一致 (0.70);
- *   - 新增 smc_get_template_points。 */
-#define SM_C_API_VERSION 2
+ *   - 新增 smc_get_template_points。
+ *
+ * v3 (相对 v2 的不兼容变更, 调用方须同步头文件; ADR-0003 自动参数推导与推导值回填):
+ *   - 搜索侧最小对比度从模板训练参数移到匹配参数: SmcMatchParams 末尾新增
+ *     search_min_contrast (0 = 自动: 按当前搜索图梯度分位数推导, 夹在 [1.0,4.0],
+ *     同帧所有模板共享; 手动值优先);
+ *   - SmcTplParams.search_min_contrast 保留但废弃: 不再参与匹配, 字段仅为
+ *     维持 v2 二进制布局的历史偏移;
+ *   - SmcTplInfo 末尾追加 search_min_contrast (本次搜索实际采用的搜索侧阈值,
+ *     建模后尚未搜索时为训练期内部回退值 1.5) 与 min_contrast_auto /
+ *     min_edge_len_auto 两个自动标志, 前面已有字段的偏移不变。 */
+#define SM_C_API_VERSION 3
 
 /* ---- 错误码 (负值) ---- */
 #define SM_OK              0
@@ -94,7 +104,10 @@ typedef struct SmcTplParams {
     int    polarity;            /* 极性: 0=相同 (默认, 场景边缘极性须与模板一致) /
                                  * 1=任意 (逐点忽略极性) / 2=相反 (只找极性反转的目标) */
     double min_contrast;        /* 最小对比度 (模板侧特征筛选); 0=自动 */
-    double search_min_contrast; /* 搜索侧梯度清零阈值; 0=自动 (1.5) */
+    double search_min_contrast; /* [v3 废弃] 旧模板参数, 不再参与匹配。
+                                 * 搜索侧阈值已移到 SmcMatchParams.search_min_contrast
+                                 * (0=自动按搜索图推导, 手动值优先); 本字段仅为维持
+                                 * v2 二进制布局的历史偏移, 建议填 0。 */
     int    min_edge_len;        /* 最短边缘段 (px); 0=自动 */
     int    max_points_l0;       /* 第 0 层最大特征点数; 0=自动 (高精度 2200/快速 1200) */
     int    precise;             /* -1=默认(高精度), 1=高精度模式, 0=快速模式 */
@@ -115,6 +128,10 @@ typedef struct SmcMatchParams {
     double icp_min_fitness;     /* ICP fitness 采纳下限; 0 = 默认 (0.70) */
     int    verify_ncc;          /* 1 = 回投 NCC 验证 (只计算并输出 ncc, 不剔除结果) */
     int    dysm_as_region;      /* smc_match 的 dysm 语义: 0 = 屏蔽区域 (默认), 1 = 搜索区域 */
+    double search_min_contrast; /* v3 新增: 搜索侧梯度清零阈值; 0 = 自动 (按当前搜索图
+                                 * 第 0 层 σ=1 平滑梯度幅值 P40×1.5 推导, 夹在 [1.0,4.0],
+                                 * 同帧所有模板共享); 手动值 (>0) 优先。每次搜索可独立
+                                 * 调整, 无需重训模板。 */
 } SmcMatchParams;
 
 /* 模板信息 (自动参数报告) */
@@ -136,6 +153,12 @@ typedef struct SmcTplInfo {
                                  * P = (ox, oy) + scale * R(angle_deg) * (p - origin) */
     double origin_y;
     char   name[64];
+    /* ---- v3 末尾追加字段 (前面已有字段的偏移不变) ---- */
+    double search_min_contrast; /* 搜索侧最小对比度实际值: 最近一次搜索实际采用
+                                 * 的阈值 (手动匹配参数或按搜索图推导结果);
+                                 * 建模后尚未搜索时为训练期内部回退值 1.5 */
+    int    min_contrast_auto;   /* 模板侧最小对比度是否为自动推导 (0/1) */
+    int    min_edge_len_auto;   /* 最短边缘段是否为自动推导 (0/1) */
 } SmcTplInfo;
 
 /* ICP 精化结果 (对应 icp_refined 的 RegistrationResult) */

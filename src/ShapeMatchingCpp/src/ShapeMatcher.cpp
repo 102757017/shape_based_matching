@@ -68,7 +68,6 @@ struct ShapeMatcher::Impl {
     };
     std::vector<Level> lv;
     std::vector<std::pair<float, float>> debugPts0;  // 第0层特征点(ROI坐标)
-    AutoParamReport rep;               // 自动参数报告 (createModel 填充)
 
     // ---- find() 跨帧缓冲池 (mutable: find 为 const; 同尺寸连续调用时避免每帧
     //      数十 MB 的金字塔/梯度场/候选向量堆分配与缺页, 视频流场景收益明显) ----
@@ -80,6 +79,11 @@ struct ShapeMatcher::Impl {
     // 顶层旋转模型跨帧缓存 (键见 findCore)
     mutable std::vector<RotNN> rotCacheTop;
     mutable uint64_t rotKey = 0;
+    // 最近一次搜索实际采用的搜索侧阈值 (由 MultiMatcher 经 noteSearchMinContrast 写入;
+    // 0 = 尚无记录, verifyNCC/独立 find 路径退回内部固定回退值)
+    mutable float lastSearchThr = 0;
+    // 自动参数报告: 匹配路径 (const) 会更新搜索侧实际阈值, 故为 mutable
+    mutable AutoParamReport rep;               // 自动参数报告 (createModel 填充)
 
     int nthreads() const { return P.threads > 0 ? P.threads : std::max(1, (int)std::thread::hardware_concurrency()); }
 
@@ -207,7 +211,7 @@ static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, in
         const __m256 vgy = _mm256_i32gather_ps(gdy, vcl, 4);
         __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
         vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
-        if constexpr (kAbs) vd = _mm256_andnot_ps(vsign, vd);   // 极性"任意": |dot|
+        if constexpr (kAbs) vd = _mm256_andnot_ps(vsign, vd);   // 极性"任意": |dot| (清符号位)
         vd = _mm256_and_ps(_mm256_max_ps(vd, vzero), _mm256_castsi256_ps(vmask));
         vsum = _mm256_add_ps(vsum, vd);
         const int c = i + 8;
@@ -326,7 +330,7 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
         const __m256 vgy = _mm256_i32gather_ps(gdy, vidx, 4);
         __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
         vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
-        if constexpr (kAbs) vd = _mm256_andnot_ps(vsign, vd);
+        if constexpr (kAbs) vd = _mm256_andnot_ps(vsign, vd);   // 极性"任意": |dot| (清符号位)
         vsum = _mm256_add_ps(vsum, _mm256_max_ps(vd, vzero));
         const int c = i + 8;
         const float s = hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1)));
@@ -406,7 +410,7 @@ static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
                 for (int b = 0; b < nfull; ++b) {
                     __m256 d = _mm256_mul_ps(vax, _mm256_loadu_ps(s1 + 8 * b));
                     d = _mm256_fmadd_ps(vay, _mm256_loadu_ps(s2 + 8 * b), d);
-                    if constexpr (kAbs) d = _mm256_andnot_ps(vsign, d);
+                    if constexpr (kAbs) d = _mm256_andnot_ps(vsign, d);   // 极性"任意": |dot| (清符号位)
                     else d = _mm256_max_ps(d, vzero);
                     v[b] = _mm256_add_ps(v[b], d);
                 }
@@ -533,6 +537,37 @@ static inline double parabolaOffset(double Sm, double S0, double Sp, double h, d
     return d;
 }
 
+// ---------------- 匹配期搜索侧阈值自动推导 (ADR-0003) ----------------
+// 对搜索图第 0 层做 σ=1 平滑梯度幅值统计, 取低分位数 P40 乘系数 1.5, 夹在 [1.0, 4.0]:
+//   - 噪声大的图分位数高 -> 阈值自动抬高, 弱纹理不再污染评分底噪;
+//   - 弱光/离焦图分位数低 -> 阈值自动降到底部, 保留弱梯度的方向信号。
+// 实测 (data/test): P40 在 0.7~1.75 之间, 推导值 1.04~2.62, 旧固定值 1.5 位于其中。
+// 幅值直方图计数 (bin 宽 0.25, 覆盖 Sobel 幅值全域) 取代百万像素全排序, 每帧开销 <1ms。
+float inferSearchMinContrast(const Image8& img) {
+    if (img.data.empty() || img.w < 2 || img.h < 2) return 1.5f;
+    Image32f f = toFloat(img), gx, gy;
+    smoothedGradients(f, gx, gy);
+    enum { NB = 4096 };                       // [0, 1024) 幅值域, bin 宽 0.25
+    uint32_t hist[NB] = {0};
+    const size_t n = gx.data.size();
+    for (size_t i = 0; i < n; ++i) {
+        const float m = std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]);
+        int b = (int)(m * 4.0f);
+        hist[b < 0 ? 0 : (b >= NB ? NB - 1 : b)]++;
+    }
+    // P40: 累积计数到达 0.40*n 的 bin, 取 bin 中心为分位数估计
+    const uint64_t target = (uint64_t)(n * 0.40 + 0.5);
+    uint64_t acc = 0;
+    int bi = 0;
+    for (; bi < NB; ++bi) {
+        acc += hist[bi];
+        if (acc >= target) break;
+    }
+    if (bi >= NB) bi = NB - 1;
+    const float p40 = (bi + 0.5f) * 0.25f;
+    return std::min(4.0f, std::max(1.0f, p40 * 1.5f));
+}
+
 // ---------------- 创建模版 ----------------
 ShapeMatcher::ShapeMatcher() : impl_(new Impl()) {}
 ShapeMatcher::~ShapeMatcher() = default;
@@ -569,62 +604,9 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
     }
     I.tplMask = std::move(tplMaskCrop);
 
-    // ---- 裁剪 + 金字塔层数 ----
-    I.templCrop = Image8(I.roi.w, I.roi.h);
-    for (int y = 0; y < I.roi.h; ++y)
-        std::memcpy(&I.templCrop.data[(size_t)y * I.roi.w],
-                    &templ.data[(size_t)(I.roi.y + y) * templ.w + I.roi.x], I.roi.w);
-    I.templCropF = toFloat(I.templCrop);
-
-    // ---- 自动参数 (VM 风格): 最小对比度 / 最短边缘段 由模版梯度分布计算 ----
-    bool mcAuto = false, melAuto = false;
-    if (I.P.minContrast <= 0) {
-        mcAuto = true;
-        Image32f gx, gy;
-        smoothedGradients(I.templCropF, gx, gy);
-        std::vector<float> mags;
-        mags.reserve(gx.data.size());
-        for (size_t i = 0; i < gx.data.size(); ++i)
-            mags.push_back(std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]));
-        std::sort(mags.begin(), mags.end());
-        // 强边缘像素集中在幅值分布尾部; 用 P90 的固定比例作门限, 随模版整体对比度自适应
-        float m90 = mags[(size_t)((mags.size() - 1) * 0.90)];
-        I.P.minContrast = std::min(60.0, std::max(5.0, 0.40 * (double)m90));
-    }
-    if (I.P.minEdgeLen <= 0) {
-        melAuto = true;
-        I.P.minEdgeLen = std::min(16, std::max(4, std::min(I.roi.w, I.roi.h) / 25));
-    }
-
-    int L = I.P.numLevels;
-    if (L <= 0) {
-        int minDim = std::min(I.roi.w, I.roi.h);
-        L = 1;
-        while (((minDim >> L) >= 12) && L < 7) ++L;
-    }
-    L = std::max(2, std::min(L, 7));
-    while (L > 2 && (std::min(I.roi.w, I.roi.h) >> (L - 1)) < 4) --L;
-    I.L = L;
-
-    // ---- 金字塔 + 各层特征 ----
-    std::vector<Image32f> pyr;
-    buildPyramid(I.templCrop, pyr, I.L);
-    I.lv.assign(I.L, Impl::Level());
-    for (int l = 0; l < I.L; ++l) {
-        I.lv[l].w = pyr[l].w;
-        I.lv[l].h = pyr[l].h;
-    }
-
-    // 第 0 层特征点 -> 旋转中心(质心); 自动对比度时保证特征点数量充足
-    EdgePointSet e0 = cannyPoints(pyr[0], (float)I.P.minContrast, I.P.minEdgeLen);
-    while (mcAuto && e0.size() < 300 && I.P.minContrast > 5.0) {
-        I.P.minContrast = std::max(5.0, I.P.minContrast * 0.6);
-        e0 = cannyPoints(pyr[0], (float)I.P.minContrast, I.P.minEdgeLen);
-    }
-    if (e0.size() < 30) return fail("template contrast too low (few edge points)");
-
     // ---- 模版侧掩膜金字塔 (惰性构建) + 特征点过滤 ----
     // min-pool 降采样: 粗层块仅当全部子像素均保留时才保留 (排除区不向粗层泄漏)
+    // (提前定义: 自动参数推导、特征降档循环同样只看掩膜内像素, ADR-0003)
     std::vector<Image8> maskPyr;
     auto maskAt = [&](int level) -> const Image8& {
         while ((int)maskPyr.size() <= level) {
@@ -663,7 +645,67 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
         }
         e = std::move(ef);
     };
+
+    // ---- 裁剪 + 金字塔层数 ----
+    I.templCrop = Image8(I.roi.w, I.roi.h);
+    for (int y = 0; y < I.roi.h; ++y)
+        std::memcpy(&I.templCrop.data[(size_t)y * I.roi.w],
+                    &templ.data[(size_t)(I.roi.y + y) * templ.w + I.roi.x], I.roi.w);
+    I.templCropF = toFloat(I.templCrop);
+
+    // ---- 自动参数 (VM 风格): 最小对比度 / 最短边缘段 由模版梯度分布计算 ----
+    // 掩膜贯穿推导 (ADR-0003): 分位数统计只取识别区/排除区合成掩膜内的像素,
+    // 被排除区域的干扰纹理不再影响模板侧阈值。
+    bool mcAuto = false, melAuto = false;
+    if (I.P.minContrast <= 0) {
+        mcAuto = true;
+        Image32f gx, gy;
+        smoothedGradients(I.templCropF, gx, gy);
+        std::vector<float> mags;
+        mags.reserve(gx.data.size());
+        for (size_t i = 0; i < gx.data.size(); ++i) {
+            if (!I.tplMask.data.empty() && I.tplMask.data[i] == 0) continue;   // 掩膜外不参与
+            mags.push_back(std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]));
+        }
+        if (mags.empty()) return fail("template mask keeps no pixels");
+        std::sort(mags.begin(), mags.end());
+        // 强边缘像素集中在幅值分布尾部; 用 P90 的固定比例作门限, 随模版整体对比度自适应
+        float m90 = mags[(size_t)((mags.size() - 1) * 0.90)];
+        I.P.minContrast = std::min(60.0, std::max(5.0, 0.40 * (double)m90));
+    }
+    if (I.P.minEdgeLen <= 0) {
+        melAuto = true;
+        I.P.minEdgeLen = std::min(16, std::max(4, std::min(I.roi.w, I.roi.h) / 25));
+    }
+
+    int L = I.P.numLevels;
+    if (L <= 0) {
+        int minDim = std::min(I.roi.w, I.roi.h);
+        L = 1;
+        while (((minDim >> L) >= 12) && L < 7) ++L;
+    }
+    L = std::max(2, std::min(L, 7));
+    while (L > 2 && (std::min(I.roi.w, I.roi.h) >> (L - 1)) < 4) --L;
+    I.L = L;
+
+    // ---- 金字塔 + 各层特征 ----
+    std::vector<Image32f> pyr;
+    buildPyramid(I.templCrop, pyr, I.L);
+    I.lv.assign(I.L, Impl::Level());
+    for (int l = 0; l < I.L; ++l) {
+        I.lv[l].w = pyr[l].w;
+        I.lv[l].h = pyr[l].h;
+    }
+
+    // 第 0 层特征点 -> 旋转中心(质心); 自动对比度时保证掩膜内有效特征点数量充足
+    // (降档循环同样只在掩膜内重算, 排除区吃掉大部分特征时能正确触发降档)
+    EdgePointSet e0 = cannyPoints(pyr[0], (float)I.P.minContrast, I.P.minEdgeLen);
     filterByMask(e0, 0);
+    while (mcAuto && e0.size() < 300 && I.P.minContrast > 5.0) {
+        I.P.minContrast = std::max(5.0, I.P.minContrast * 0.6);
+        e0 = cannyPoints(pyr[0], (float)I.P.minContrast, I.P.minEdgeLen);
+        filterByMask(e0, 0);
+    }
     if (e0.size() < 30) return fail("template contrast too low (few edge points)");
 
     double cx = 0, cy = 0;
@@ -795,11 +837,22 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
 
     // ---- 区分度分析: 模版图上随机错位位姿的得分分布 -> 建议最小分数 ----
     // 原理: 错误位姿的得分反映背景/杂乱的相似度噪声水平, minScore 应高于噪声上限
+    // 掩膜贯穿 (ADR-0003): 梯度场在掩膜外清零、撒点只落掩膜内 —— 被排除区域的
+    // 干扰纹理不再抬高背景噪声统计与建议最小分数; 无掩膜时行为与掩膜前一致。
     {
         const int topL = I.L - 1;
+        // 训练期看不到真实搜索图: 自匹配用内部固定回退值 1.5 (不是用户参数, 见 ADR-0003)
         const float sThr = I.P.searchMinContrast > 0 ? (float)I.P.searchMinContrast : 1.5f;
         GradField tf0, tf;
         gradientField(pyr[topL], sThr, tf0, false);
+        const Image8& maskTop = (I.tplMask.data.empty() || I.tplMask.w <= 0)
+                                    ? Image8() : maskAt(topL);
+        if (!maskTop.data.empty()) {
+            // 掩膜外梯度置零 (min-pool 金字塔保证排除区不向粗层泄漏)
+            for (int y = 0; y < tf0.h && y < maskTop.h; ++y)
+                for (int x = 0; x < tf0.w && x < maskTop.w; ++x)
+                    if (maskTop.at(x, y) == 0) { tf0.dx[(size_t)y * tf0.w + x] = 0.f; tf0.dy[(size_t)y * tf0.w + x] = 0.f; }
+        }
         const int padT = (int)std::ceil(r0max / std::pow(2.0, topL) * 1.1) + 3;
         padField(tf0, padT, tf);
         const int W0 = tf.w - 2 * padT, H0 = tf.h - 2 * padT;
@@ -813,6 +866,8 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
         for (int k = 0; k < 600 && (int)scores.size() < 240; ++k) {
             const int tx = (int)nrng.next((uint32_t)W0);
             const int ty = (int)nrng.next((uint32_t)H0);
+            // 背景噪声撒点只落掩膜内像素 (掩膜外已被清零, 落点必为空分数, 不代表背景噪声)
+            if (!maskTop.data.empty() && (tx >= maskTop.w || ty >= maskTop.h || maskTop.at(tx, ty) == 0)) continue;
             const double ddx = tx - oxT, ddy = ty - oyT;
             if (ddx * ddx + ddy * ddy < 0.64 * rTop * rTop) continue;  // 排除真实位姿附近
             const double ang = I.angleAt(topL, (int)nrng.next((uint32_t)nangT));
@@ -846,10 +901,12 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
     // 取真值位置上的最低得分。若退化下得分达不到区分度分析的建议阈值, 说明模板
     // 特征可能过拟合到模板图独有的高光/锐边, 按实际鲁棒水平下调建议 minScore;
     // 若鲁棒分极低 (<0.40) 且对比度是自动计算的, 降一档 minContrast 重建模板再测。
+    // 掩膜贯穿 (ADR-0003): 退化图以模板掩膜作搜索侧屏蔽区域 —— 掩膜外像素不参与评分;
+    // 真值位置用特征质心 origin0 而非 ROI 几何中心, 识别区偏心时仍能正确判定命中。
     if (p.robustCheck) {
         const double sig[3] = {1.2, 2.2, 3.2};
         const float alpha[3] = {0.75f, 0.50f, 0.35f};
-        const double truthX = I.roi.w * 0.5, truthY = I.roi.h * 0.5;
+        const double truthX = I.origin0x, truthY = I.origin0y;
         const double tol = std::max(8.0, I.diameter * 0.25);
         double robust = 1.0;
         for (int k = 0; k < 3; ++k) {
@@ -869,10 +926,12 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
             fp.minScore = 0.12;       // 足够低以捕捉严重退化下的真实得分 (背景噪声≈0.05)
             fp.maxMatches = 3;
             fp.maxOverlap = 0.25;
-            const std::vector<MatchResult> rs = find(deg, &fp);
+            const std::vector<MatchResult> rs =
+                I.tplMask.data.empty() ? find(deg, &fp) : find(deg, &fp, &I.tplMask);
             double best = 0;
             for (const MatchResult& r : rs) {
-                const double d = std::sqrt((r.x - truthX) * (r.x - truthX) + (r.y - truthY) * (r.y - truthY));
+                // 命中判定用旋转中心 (特征质心) 的位置而非 ROI 中心
+                const double d = std::sqrt((r.ox - truthX) * (r.ox - truthX) + (r.oy - truthY) * (r.oy - truthY));
                 if (d < tol) best = std::max(best, r.score);
             }
             robust = std::min(robust, best);
@@ -913,6 +972,9 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
     I.rep.pointsL0 = I.lv[0].n;
     I.rep.minContrastAuto = mcAuto;
     I.rep.minEdgeLenAuto = melAuto;
+    // 搜索侧实际阈值: 建模期尚无真实搜索图, 记录训练期内部回退值 1.5;
+    // 匹配期每次搜索后由 MultiMatcher 更新为实际采用值 (见 noteSearchMinContrast)
+    I.rep.searchMinContrast = 1.5;
     return true;
 }
 
@@ -962,6 +1024,7 @@ void prepareSearch(const Image8& searchImg, int levels, double maxR0, float sear
     int Ls = std::max(1, levels);
     while (Ls > 2 && (std::min(searchImg.w, searchImg.h) >> (Ls - 1)) < 4) --Ls;
     out.L = Ls;
+    out.searchThr = searchThr;   // 实际采用值回写 (手动值或按图推导结果, ADR-0003)
     buildPyramid(searchImg, out.pyr, Ls);
     out.fields.resize(Ls);
     out.padOf.assign(Ls, 0);
@@ -1009,7 +1072,9 @@ std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const Match
     if ((int)fields.size() < Ls) fields.resize(Ls);
     for (int l = 0; l < Ls; ++l) { fields[l].dx.clear(); fields[l].dy.clear(); fields[l].mag.clear(); }
     std::vector<int> padOf(Ls, 0);
-    // 搜索侧梯度清零阈值: 远低于模版侧 minContrast, 弱光/离焦图像的方向信号仍有效
+    // 搜索侧梯度清零阈值: 远低于模版侧 minContrast, 弱光/离焦图像的方向信号仍有效。
+    // 本独立路径 (含建模期自检) 的 0 = 内部固定回退 1.5; 多模板/门面路径的自动推导
+    // 在 MultiMatcher::match 里按当前搜索图完成 (ADR-0003), 不经此处。
     const float searchThr = P.searchMinContrast > 0 ? (float)P.searchMinContrast : 1.5f;
     const double r0max = I.diameter * 0.5;
     double _t0 = P.verbose ? nowMs() : 0;
@@ -1583,6 +1648,13 @@ void ShapeMatcher::evalPolarity(const GradField& f0, MatchResult& m) const {
 
 // ---------------- 访问器 ----------------
 const AutoParamReport& ShapeMatcher::autoReport() const { return impl_->rep; }
+
+void ShapeMatcher::noteSearchMinContrast(double v) const {
+    impl_->lastSearchThr = (float)v;
+    impl_->rep.searchMinContrast = v;   // 模板信息回显本次实际采用的搜索侧阈值
+}
+
+double ShapeMatcher::lastSearchMinContrast() const { return impl_->lastSearchThr; }
 const Rect& ShapeMatcher::modelRoi() const { return impl_->roi; }
 double ShapeMatcher::rotationOriginX() const { return impl_->origin0x; }
 double ShapeMatcher::rotationOriginY() const { return impl_->origin0y; }

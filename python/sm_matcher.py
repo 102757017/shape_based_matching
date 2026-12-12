@@ -7,7 +7,8 @@
    参数与内核语义一一对应, 不做任何上游换算:
      - 训练参数 (模板属性)  <-> SmcTplParams : 金字塔层数 / 角度范围与步长 / 缩放范围与步长 /
        极性 (相同·任意·相反) / 最小对比度 / 最短边缘段 / 特征点数 / 匹配模式 / 鲁棒自检
-     - 匹配参数 (搜索行为)  <-> SmcMatchParams: 最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC
+     - 匹配参数 (搜索行为)  <-> SmcMatchParams: 最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC /
+       搜索侧最小对比度 (0 = 自动按当前搜索图推导, ADR-0003)
      - 位姿搜索范围与极性只在训练参数里指定; 线程数固定取硬件逻辑核数
      - 所有 "0 / None" 一律表示自动 (由内核按模板推导)
    train() 落盘 <base>.tpl.json + <base>.tpl.png [+ <base>.tpl.mask.png], load() 据此确定性重训;
@@ -501,9 +502,9 @@ class Matcher:
 
 
 # ==============================================================================
-# 原生门面 ShapeMatcher (smc_* C ABI, 与 include/sm/ShapeMatchC.h 的 API v2 对应)
+# 原生门面 ShapeMatcher (smc_* C ABI, 与 include/sm/ShapeMatchC.h 的 API v3 对应)
 # ==============================================================================
-SMC_API_VERSION = 2            # 必须与 DLL 的 SM_C_API_VERSION 相同, 否则结构体布局对不上
+SMC_API_VERSION = 3            # 必须与 DLL 的 SM_C_API_VERSION 相同, 否则结构体布局对不上
 SM_ERR_OVERFLOW = -6           # 结果数超过缓冲容量 (仍已写入容量内的结果)
 
 POLARITY_SAME = 0              # 相同: 场景边缘极性须与模板一致
@@ -515,6 +516,7 @@ TEMPLATE_FORMAT = "shape_match_cpp.template"
 
 # 参数表: 键 -> (类型, 默认值)。默认值即内核 MatcherParams / MultiMatchParams 的默认值;
 # 0 / None = 自动。出现在这里之外的键一律报错 (不静默忽略拼写错误的参数)。
+# 注意 (ADR-0003): 搜索侧最小对比度属匹配参数 (search_min_contrast), 不在训练参数里。
 TRAIN_DEFAULTS = (
     ('num_levels', int, 0),                 # 金字塔层数; 0 = 自动
     ('angle_start', float, 0.0),            # 起始角 (度); 仅 angle_extent >= 0 (非全角度) 时有意义
@@ -526,7 +528,6 @@ TRAIN_DEFAULTS = (
     ('scale_step', float, 0.0),             # 第 0 层缩放步长; 0 = 自动
     ('polarity', int, POLARITY_SAME),       # 见 POLARITY_*
     ('min_contrast', float, 0.0),           # 最小对比度 (模板侧特征筛选); 0 = 自动
-    ('search_min_contrast', float, 0.0),    # 搜索侧梯度清零阈值; 0 = 自动
     ('min_edge_len', int, 0),               # 最短边缘段 (px); 0 = 自动
     ('max_points', int, 0),                 # 第 0 层特征点数上限; 0 = 自动
     ('precise', bool, True),                # True = 高精度匹配, False = 快速匹配
@@ -541,6 +542,8 @@ MATCH_DEFAULTS = (
     ('icp_max_corr_dist', float, 0.0),      # ICP 对应点最大距离 (px); 0 = 自动
     ('icp_min_fitness', float, 0.0),        # ICP fitness 采纳下限; 0 = 默认 0.70
     ('verify_ncc', bool, False),            # 回投 NCC 验证
+    ('search_min_contrast', float, 0.0),    # 搜索侧梯度清零阈值; 0 = 自动 (按当前搜索图推导,
+                                            #   夹在 [1.0,4.0], 同帧所有模板共享; 手动值优先)
 )
 TRAIN_KEYS = tuple(k for k, _t, _d in TRAIN_DEFAULTS)
 MATCH_KEYS = tuple(k for k, _t, _d in MATCH_DEFAULTS)
@@ -580,6 +583,8 @@ def _as_gray_u8(arr):
 # ---------------- ctypes 结构 (与 include/sm/ShapeMatchC.h 一致) ----------------
 
 class SmcTplParamsT(C.Structure):
+    # search_min_contrast 自 ABI v3 废弃: 字段保留为维持 v2 二进制布局的历史偏移,
+    # 内核不再读它; 搜索侧阈值改在 SmcMatchParamsT.search_min_contrast 里指定。
     _fields_ = [("num_levels", C.c_int),
                 ("angle_start", C.c_double), ("angle_extent", C.c_double),
                 ("angle_step_deg", C.c_double),
@@ -598,7 +603,8 @@ class SmcMatchParamsT(C.Structure):
                 ("max_overlap", C.c_double),
                 ("use_icp", C.c_int), ("icp_max_iter", C.c_int),
                 ("icp_max_corr_dist", C.c_double), ("icp_min_fitness", C.c_double),
-                ("verify_ncc", C.c_int), ("dysm_as_region", C.c_int)]
+                ("verify_ncc", C.c_int), ("dysm_as_region", C.c_int),
+                ("search_min_contrast", C.c_double)]   # v3 新增; 0 = 自动
 
 
 class SmcMatchT(C.Structure):
@@ -624,7 +630,11 @@ class SmcTplInfoT(C.Structure):
                 ("suggest_min_score", C.c_double), ("robust_score", C.c_double),
                 ("polarity", C.c_int),
                 ("origin_x", C.c_double), ("origin_y", C.c_double),
-                ("name", C.c_char * 64)]
+                ("name", C.c_char * 64),
+                # ---- v3 末尾追加字段 (前面字段偏移不变) ----
+                ("search_min_contrast", C.c_double),   # 本次搜索实际采用的搜索侧阈值
+                ("min_contrast_auto", C.c_int),        # 模板侧最小对比度是否自动
+                ("min_edge_len_auto", C.c_int)]        # 最短边缘段是否自动
 
 
 _smc_bound = False
@@ -778,6 +788,10 @@ class ShapeMatcher:
             'min_edge_len': info.min_edge_len,           # 最短边缘段 (实际使用)
             'suggest_min_score': info.suggest_min_score, # 建议最小分数 (min_score=0 时生效)
             'robust_score': info.robust_score,           # 退化自匹配鲁棒分 (-1 = 未计算)
+            'search_min_contrast': info.search_min_contrast,  # 搜索侧实际阈值 (最近一次搜索;
+                                                              #   训练后未匹配时 = 内部回退 1.5)
+            'min_contrast_auto': bool(info.min_contrast_auto),   # 模板侧最小对比度是否自动
+            'min_edge_len_auto': bool(info.min_edge_len_auto),   # 最短边缘段是否自动
             'polarity': info.polarity,
             'origin_x': info.origin_x,                   # 旋转中心 (ROI 坐标)
             'origin_y': info.origin_y,
@@ -817,7 +831,7 @@ class ShapeMatcher:
         tp.scale_step = params['scale_step'] if params['use_scale'] else 0.0
         tp.polarity = params['polarity']
         tp.min_contrast = params['min_contrast']
-        tp.search_min_contrast = params['search_min_contrast']
+        # tp.search_min_contrast 已废弃 (v3): 保持 0, 不再从训练参数映射
         tp.min_edge_len = params['min_edge_len']
         tp.max_points_l0 = params['max_points']
         tp.precise = 1 if params['precise'] else 0
@@ -861,7 +875,10 @@ class ShapeMatcher:
         return list(self._classes)
 
     def get_template_info(self, class_id):
-        """模板信息 (内核自动参数报告): 层数 / 步长 / 对比度 / 特征点数 / 建议最小分数 / 鲁棒分等。"""
+        """模板信息 (内核自动参数报告): 层数 / 步长 / 对比度 / 特征点数 / 建议最小分数 / 鲁棒分 /
+        搜索侧实际阈值等。每次调用都从内核重新读取: 匹配会更新搜索侧实际采用的阈值,
+        缓存值会滞后 (ADR-0003 推导值回填)。"""
+        self._refresh(class_id)
         return dict(self._entry(class_id)['info'])
 
     def get_train_params(self, class_id):
@@ -979,7 +996,9 @@ class ShapeMatcher:
             "train_params": e['train_params'],
             "auto": {k: info[k] for k in ('levels', 'angle_step0', 'angle_step_top', 'scale_step0',
                                           'min_contrast', 'min_edge_len', 'points_l0',
-                                          'suggest_min_score', 'robust_score')},
+                                          'suggest_min_score', 'robust_score',
+                                          'search_min_contrast')},
+            # ↑ auto 段仅作人工参考快照 (含搜索侧阈值); 加载按 train_params 确定性重训, 不回读
         }
         if tpl_mask is not None:
             write_png(stem + ".tpl.mask.png", tpl_mask)
@@ -1039,11 +1058,12 @@ class ShapeMatcher:
         scl = sorted(float(v) for v in info.get("sm_scale_range", (1.0, 1.0)))
         crop = _imread_gray(os.path.join(directory, stem + ".jpg"))
         mask_path = os.path.join(directory, stem + ".mask.png")
+        # 旧参数的 weak_thresh 是搜索侧阈值, 自 v3 起归匹配参数 (search_min_contrast),
+        # 不再随模板导入 —— 搜索阈值按当前搜索图自动推导或匹配时手动指定 (ADR-0003)
         params = {
             'angle_start': ang[0], 'angle_extent': ang[1],
             'use_scale': (scl[1] - scl[0]) > 1e-9, 'scale_min': scl[0], 'scale_max': scl[1],
             'min_contrast': float(tp.get('strong_thresh') or 0) / 4.0,
-            'search_min_contrast': float(tp.get('weak_thresh') or 0) / 4.0,
             'max_points': int(tp.get('feature_num') or 0),
         }
         params.update(override_params or {})
@@ -1107,6 +1127,7 @@ class ShapeMatcher:
         mp.icp_min_fitness = p['icp_min_fitness']
         mp.verify_ncc = 1 if p['verify_ncc'] else 0
         mp.dysm_as_region = as_region
+        mp.search_min_contrast = p['search_min_contrast']   # 0 = 自动按搜索图推导 (v3)
 
         id_arr = (C.c_int * len(ids))(*ids)
         cap = max(16, p['max_matches'])

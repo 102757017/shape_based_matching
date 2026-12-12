@@ -19,7 +19,7 @@
 | 图像金字塔 | 逐层 5-tap 二项式平滑 [1,4,6,4,1]/16 + 隔行隔列抽取（与 OpenCV pyrDown 同族） | 金字塔层数 |
 | 特征点提取 | σ=1 高斯平滑 → Sobel(÷4) → 梯度方向非极大值抑制 → 最小对比度门限 → 最短边缘段过滤 | 最小对比度 MinContrast |
 | 特征描述 | 每个边缘点存储单位梯度方向向量 (dx,dy)，各层点数按 0.35^l 递减；超上限时**幅值降序 + 空间最小间距贪心抽样**（强且覆盖整个零件含外轮廓），Fisher-Yates 确定性打乱 | — |
-| 自动参数 | minContrast=0.4×P90(梯度幅值)、minEdgeLen、层数、角度/缩放步长、区分度分析建议 minScore 全部由模版自动计算（VM“自动计算参数”） | 自动参数 |
+| 自动参数 | minContrast=0.4×P90(梯度幅值，只取模板掩膜内像素)、minEdgeLen、层数、角度/缩放步长、区分度分析建议 minScore 全部由模版自动计算（VM“自动计算参数”）；推导出的实际值经模板信息接口回填（v3） | 自动参数 |
 | 极性 | 模板参数 `polarity`：相同（默认）/ 任意 / 相反。相反 = 模型方向取反后按"相同"评分；任意 = 评分时逐点取 \|dot\|（独立评分内核，热循环无分支） | 极性 |
 
 ### 1.2 搜索匹配（对应 VM"运行匹配"）
@@ -55,8 +55,11 @@
 - **缩放步长金字塔化**：r=270px 的模型，缩放误差 1.5% 即让最外缘特征偏移 4px+
   脱离边缘。缩放网格必须与角度一样逐层加倍。
 - **搜索侧梯度阈值**：模版侧 minContrast 用于筛选特征点；搜索图像（弱光/离焦）
-  梯度天然弱 5-10 倍，方向信息仍然有效，搜索侧阈值必须独立且远低于模版侧
-  （`searchMinContrast`，默认 1.5）。
+  梯度天然弱 5-10 倍，方向信息仍然有效，搜索侧阈值必须独立且远低于模版侧。
+  自 v3（ADR-0003）起搜索侧阈值属**匹配参数**（`SmcMatchParams.searchMinContrast`）：
+  0 = 自动，按当前搜索图第 0 层 σ=1 平滑梯度幅值 P40×1.5 推导，夹在 [1.0,4.0]
+  （噪声大的图自动抬高、弱光图自动降低，同帧所有模板共享一次推导），手动值优先；
+  建模期区分度/鲁棒自检看不到真实搜索图，内核内部固定回退 1.5。
 - **粗层早停参考值不能随 bestScore 提高**：精化扫描中若以当前最优分数为早停
   参考，与最优接近的真实位姿会因前缀均值随机波动被误杀，破坏 argmax 选择
   （弱梯度图尤其明显）。参考值必须固定为 minScore，只拒绝明显低于阈值的噪声。
@@ -223,7 +226,7 @@ repeats=10 取中位耗时。
 |---|---|
 | ROI | Otsu + 最大暗色连通域 + 8px 边距 |
 | 金字塔层数 | 层内 ROI 最小边 ≥ 12px 的最大层数（特征过少时自动降层） |
-| 最小对比度 | 模版梯度幅值 P90 × 0.40（特征点 <300 时自动降档重提） |
+| 最小对比度 | 模版梯度幅值 P90 × 0.40（特征点 <300 时自动降档重提；分位数统计只取模板掩膜内像素） |
 | 最短边缘段 | min(w,h)/25 夹在 [4,16] |
 | 特征点上限 | maxPointsL0（2200），各层 ×0.35 递减，幅值降序+空间分散抽样 |
 | 角度步长 | 顶层由特征最大旋转位移 <1px 反推，快速模式 ×1.6，逐层加倍 |
@@ -234,7 +237,11 @@ repeats=10 取中位耗时。
 各跑一次自匹配取真值位置最低分。若低于建议 minScore → 按实际鲁棒水平下调
 （不低于噪声上界 μ+4σ，避免落入误检区）；若鲁棒分 <0.40 且对比度是自动的 →
 降档 minContrast 重建模板再测（防特征过拟合到模版图独有的高光/锐边）。
+真值位置 = 特征质心 origin（识别区偏心时仍能正确判定）；退化图以模板掩膜作
+搜索侧屏蔽区域（掩膜外像素不参与评分）。
 可用 `--no-robust-check` 关闭（省 ~35ms 建模时间） |
+| 搜索侧阈值（匹配期） | 按当前搜索图第 0 层 σ=1 平滑梯度幅值 P40×1.5 推导，夹 [1.0,4.0]，
+同帧所有模板共享；手动值（匹配参数 >0）优先。实际采用值随每次搜索更新到模板信息 |
 
 ### 5.1 旋转+缩放+多目标精度（合成场景，已知真值 GT）
 
@@ -289,20 +296,25 @@ C#/Java FFI 等），接口设计对应 shape_based_matching (icp_refined) 项�
   （+1 相同 / −1 相反 / 0 无法判断）与 `polarity_agreement`（一致率）。
 - **NCC 回投验证**：`verify_ncc=1` 时每条结果附带零件掩膜内 NCC（只输出，不剔除结果）。
 - **参数归属**：角度/缩放搜索范围与极性只在 `SmcTplParams` 指定，`SmcMatchParams` 只含搜索
-  行为参数（分数/数量/重叠/ICP/NCC/掩膜语义），不再重复（线程数固定取硬件逻辑核数）。
+  行为参数（分数/数量/重叠/ICP/NCC/掩膜语义/搜索侧最小对比度），不再重复（线程数固定取硬件逻辑核数）。
+  `SmcTplParams.search_min_contrast` 自 v3 废弃（字段保留维持旧布局，不再参与匹配）。
 
 ### 6.2 用法示例（完整可运行版本见 examples/c_demo/main.c 与 python_demo.py）
 
-当前为 C ABI **v2**（`SM_C_API_VERSION` = 2）。相对 v1 的不兼容变更（详见头文件顶部注释）：
-匹配参数移除了与训练参数重复的角度/缩放范围和 `threads`；模板参数新增 `polarity`，
-`angle_extent` 改为 -1 自动 / 0 不搜索旋转 / >0 自定义范围；结果新增极性字段；
-新增 `smc_get_template_points`（模板特征点，供调用方把命中位姿叠加显示到场景图）。
+当前为 C ABI **v3**（`SM_C_API_VERSION` = 3）。相对 v2 的不兼容变更（ADR-0003，详见头文件顶部注释）：
+搜索侧最小对比度从模板训练参数移到匹配参数（`SmcMatchParams` 末尾新增
+`search_min_contrast`，0 = 自动按搜索图推导，手动值优先，同帧所有模板共享）；
+`SmcTplParams.search_min_contrast` 保留但废弃（不再参与匹配）；`SmcTplInfo` 末尾追加
+`search_min_contrast`（本次搜索实际采用值）与 `min_contrast_auto` / `min_edge_len_auto`
+自动标志，前面已有字段的偏移不变。相对 v1 的变更（移除重复的角度/缩放匹配参数、新增极性与
+`smc_get_template_points` 等）见头文件注释。
 
 ```c
 smc_matcher* m = smc_create();
 SmcTplParams tp; smc_tpl_params_init(&tp);   /* 全自动参数 (VM 风格): 全角度 / 缩放 0.9~1.1 / 极性相同 */
 tp.polarity = SM_POLARITY_SAME;              /* 极性: SAME 相同 / IGNORE 任意 / OPPOSITE 相反 */
 /* tp.angle_extent: -1 自动(全角度) / 0 不搜索旋转 / >0 自定义范围 (配合 tp.angle_start) */
+/* tp.search_min_contrast 自 v3 废弃: 填 0, 搜索侧阈值改在 SmcMatchParams 里指定 */
 int tpl_id;
 smc_add_template(m, tpl_img, w, h, w,
                  tpl_mask /*可 NULL*/, w, roi /*可 NULL*/, &tp, &tpl_id);
@@ -312,6 +324,7 @@ mp.max_matches = 4;
 mp.use_icp = 1;          /* ICP 位姿精化 (icp_refined 风格) */
 mp.verify_ncc = 1;       /* NCC 回投验证 */
 mp.dysm_as_region = 0;   /* dysm 语义: 0 屏蔽区域 / 1 搜索区域 */
+mp.search_min_contrast = 0;  /* v3: 0 = 自动按当前搜索图推导 ([1,4]); >0 手动值优先 */
 
 SmcMatch out[8]; int n = 0;
 smc_match(m, scene, sw, sh, sw,
@@ -322,6 +335,13 @@ for (int i = 0; i < n; ++i)
     printf("tpl=%d score=%.3f (%.2f,%.2f) ang=%+.2f scale=%.3f polarity=%+d\n",
            out[i].template_id, out[i].score, out[i].x, out[i].y,
            out[i].angle_deg, out[i].scale, out[i].polarity);
+
+/* 推导值回填 (v3): 模板信息含搜索侧实际阈值与自动标志, 供界面只读显示 */
+SmcTplInfo info;
+smc_get_template_info(m, tpl_id, &info);
+printf("search_thr=%.2f (min_contrast%s自动, min_edge_len%s自动)\n",
+       info.search_min_contrast,
+       info.min_contrast_auto ? "" : "非", info.min_edge_len_auto ? "" : "非");
 smc_destroy(m);
 ```
 
@@ -397,8 +417,14 @@ Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` �
 
 - **参数归属**与 C ABI 一致：位姿搜索范围（角度 / 缩放范围与步长）、极性、特征提取参数是
   **训练参数**（`train(..., train_params=...)`，键见 `TRAIN_KEYS`，0 = 自动）；`match()` 只收
-  搜索行为参数（`MATCH_KEYS`：最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC）。传入已移除的
-  匹配参数（`angle_start` / `use_scale` / `threads` …）直接 `TypeError`。
+  搜索行为参数（`MATCH_KEYS`：最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC /
+  `search_min_contrast`）。传入已移除的匹配参数（`angle_start` / `use_scale` / `threads` …）
+  直接 `TypeError`；训练参数里的 `search_min_contrast` 同样已移除（v3 起归匹配参数）。
+- **推导值回填**（v3）：`get_template_info()` 含搜索侧实际阈值（最近一次搜索实际采用的值，
+  训练后未匹配时 = 内部回退 1.5）与 `min_contrast_auto` / `min_edge_len_auto` 自动标志；
+  落盘清单的 `auto` 段同步包含搜索侧阈值快照（仅人工参考，加载按 `train_params` 重训不回读）。
+  角度 / 缩放范围经 `get_template_info()` 的 `angle_start/angle_extent/scale_min/scale_max`
+  返回，不作为推导值回填。
 - **训练即登记**：`train()` 返回时模板已在句柄里，不需要再从文件加载；给了 `save_dir` 则同时
   落盘 `<类别名>.tpl.json + .tpl.png [+ .tpl.mask.png]`。`load()` = 按清单里的训练参数 + 模板图
   确定性重训，结果与训练时逐位一致；也能导入旧版门面落盘的 `*.yaml / *.info.json`。
@@ -410,8 +436,10 @@ Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` �
   不一致直接报错，避免带着错位的结构体继续运行。
 
 `python/sm_ui.py`（PySide6）按内核的参数语义组织界面：「模板训练」页即模板参数（③ 位姿搜索
-范围、④ 特征与极性，数值项勾选「自动」即 0），训练后显示内核实际采用的自动参数；「模板匹配」页
-即匹配参数，结果表含极性与极性一致率；「匹配 ROI」按搜索区域语义生效。
+范围、④ 特征与极性，数值项勾选「自动」即 0），训练后显示内核实际采用的自动参数，并在每个
+「自动」控件旁以只读形式回填推导出的实际值（训练成功 / 参数回填 / 模板选中 / 加载模板后刷新，
+勾选状态不被回填改变）；「模板匹配」页即匹配参数（含搜索侧最小对比度，0 = 自动按测试图推导，
+匹配后同步刷新为本次实际采用值），结果表含极性与极性一致率；「匹配 ROI」按搜索区域语义生效。
 
 ```bash
 python python/sm_ui.py                       # 依赖 PySide6 numpy opencv-python
