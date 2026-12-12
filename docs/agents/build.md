@@ -73,6 +73,13 @@ scripts\build_target.bat shape_based_matching_c build\vs\x64-Debug
    `build/` 重配重编。C 侧 ↔ C# 侧的完整 ABI 契约（导出名 / 结构体 / 调用约定 / 位数）
    及消费端路径的"每台机器不同"配置，见 `docs/agents/consumer.md`；换完版本跑
    `scripts/check_abi.bat`（已挂在 `smoke.bat` 末尾）即可自动校验。
+5. **Visual Studio 升级后构建报 `CreateProcess failed`**：VS 工具集升级会替换 `cl.exe`
+   所在目录（如 `VC\Tools\MSVC\14.51.36231\` → `14.52.37025\`），而
+   `build\CMakeCache.txt` 里记的是旧路径。此时重跑 `scripts\configure.bat` **不会**换掉
+   编译器（CMake 沿用缓存里的路径），必须二选一：删掉 `build\` 全量重配；或在
+   `vcvars64.bat` 环境下带 `-DCMAKE_C_COMPILER / -DCMAKE_CXX_COMPILER /
+   -DCMAKE_LINKER / -DCMAKE_AR=<新工具集路径>` 重新 configure（保留缓存里的其它
+   选项）。两棵构建树（`build\` 与 `build\vs\<配置>\`）各自独立，需分别处理。
 
 ## 四、本地偏离上游的改动（换机器 / 拉取上游时需留意）
 

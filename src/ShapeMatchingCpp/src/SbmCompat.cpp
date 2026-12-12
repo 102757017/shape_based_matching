@@ -384,6 +384,25 @@ bool jsonParse(const std::string& text, Jv& out) {
     return jp.ok;
 }
 
+// 从本库自己写出的受限 YAML 中读一个数值字段 (行形如 "  <key>: <num>")。
+// 只认行首 (跳过空白后) 的键, 避免命中其它键的子串; 找不到或无法解析返回 false。
+bool yamlNumber(const std::string& text, const std::string& key, double& out) {
+    const std::string tag = key + ":";
+    size_t pos = 0;
+    while ((pos = text.find(tag, pos)) != std::string::npos) {
+        size_t k = text.rfind('\n', pos) + 1;   // 行首 (首行时 rfind 返回 npos, +1 回绕为 0)
+        while (k < pos && (text[k] == ' ' || text[k] == '\t')) ++k;
+        if (k == pos) {
+            const char* v = text.c_str() + pos + tag.size();
+            char* end = nullptr;
+            const double num = std::strtod(v, &end);
+            if (end != v) { out = num; return true; }
+        }
+        pos += tag.size();
+    }
+    return false;
+}
+
 // ---------------- 受限 YAML 写入 (仅本库自己的 schema, 加载只读 info.json) ----------------
 
 void writeYamlTemplate(std::ostream& os, const std::string& classId, const std::string& imgFile,
@@ -512,17 +531,23 @@ thread_local std::string g_sbmLastError;
 
 MatcherParams mapTrainParams(const sbm_train_params_t& p) {
     MatcherParams P;
-    P.numLevels = (p.pyramid_level_count > 0) ? std::min(8, p.pyramid_level_count) : 0;
+    // 上游的 pyramid_levels (每层位移容差 T) 与 angle_step / scale_step (离散模板变体的间隔)
+    // 描述的是 line2Dup 的离散采样, 与本内核"金字塔由粗到细连续搜索"没有对应关系, 实测两项
+    // 直接映射都有害 (数据: data/model.bmp, 直径 552px):
+    //   - 个数 -> 层数: 习惯值 [4,8] 把层数压到 2, 大零件的穷举扫描落在半分辨率层, 约 2.5s/次;
+    //   - 步长 -> 第 0 层步长: 习惯值 (15° / 0.05~0.1) 比内核按模型半径推导的步长粗 1~2 个数量级,
+    //     目标位姿稍偏离网格就丢匹配, 或尺度偏差数个百分点。
+    // 因此这三项一律交给内核自动参数 (层数 / 步长按模型尺寸推导); 记录与回显仍用调用方的原值。
+    P.numLevels = 0;
     P.angleStart = p.angle_start;
     P.angleExtent = p.angle_extent > 0 ? p.angle_extent : 0;   // <=0: 单角度
-    P.angleStepDeg = p.angle_step > 0 ? p.angle_step : 0.0;
+    P.angleStepDeg = 0.0;
     double s0 = std::min(p.scale_start, p.scale_end);
     double s1 = std::max(p.scale_start, p.scale_end);
     P.useScale = (s1 - s0) > 1e-9;
     if (P.useScale) {
         P.scaleMin = s0;
-        P.scaleMax = s1;
-        P.scaleStep = (p.scale_step > 0 && p.scale_step < (s1 - s0)) ? p.scale_step : 0.0;
+        P.scaleMax = s1;              // scaleStep 保持 0 = 自动
     }
     P.minContrast = p.strong_thresh > 0 ? p.strong_thresh / kThrScale : 0.0;
     P.searchMinContrast = p.weak_thresh > 0 ? p.weak_thresh / kThrScale : 0.0;
@@ -760,6 +785,10 @@ SBM_API int sbm_train(void* handle, const sbm_image_t* image, const int roi[4],
             js << "    \"sm_angle_range\": [" << params->angle_start << ", " << params->angle_extent << "],\n";
             js << "    \"sm_scale_range\": [" << std::min(params->scale_start, params->scale_end) << ", "
                << std::max(params->scale_start, params->scale_end) << "],\n";
+            // 步长必须随模板落盘: 加载 = 按落盘参数重训。丢了步长, 重载后的模型会换成
+            // 另一套角度/缩放搜索网格 (曾退回 15°/0.5), 与训练时的模板不再等价。
+            js << "    \"sm_angle_step\": " << params->angle_step << ",\n";
+            js << "    \"sm_scale_step\": " << params->scale_step << ",\n";
             js << "    \"templates\": {\n        \"0\": {\n            \"angle\": 0.0,\n            \"scale\": 1.0\n        }\n    },\n";
             js << "    \"base_template_features\": [";
             for (size_t i = 0; i < pts.size(); ++i) {
@@ -845,12 +874,13 @@ SBM_API const char* sbm_add_template_class(void* handle, const char* path,
             classId = (dot == std::string::npos) ? name : name.substr(0, dot);
         }
 
-        // 读 yaml: 仅校验 class_id 一致性 (内容不跨库互换)
+        // 读 yaml: 校验 class_id 一致性 (内容不跨库互换)
+        std::string ytxt;
         {
             std::ifstream yf(fs::u8path(yamlPath), std::ios::binary);
             std::stringstream yb;
             yb << yf.rdbuf();
-            std::string ytxt = yb.str();
+            ytxt = yb.str();
             size_t cid = ytxt.find("class_id:");
             if (cid != std::string::npos) {
                 size_t q1 = ytxt.find('"', cid), q2 = q1 == std::string::npos ? std::string::npos : ytxt.find('"', q1 + 1);
@@ -865,14 +895,26 @@ SBM_API const char* sbm_add_template_class(void* handle, const char* path,
         double featureNum = 100;
         std::vector<int> levels{4, 8};
         double weak = 30, strong = 60;
-        double angStart = 0, angExtent = 0, angStep = 15;
-        double sclMin = 1, sclMax = 1, sclStep = 0.5;
+        double angStart = 0, angExtent = 0;
+        double sclMin = 1, sclMax = 1;
+        // 步长: -1 = 尚未知。新版 info.json 自带 sm_angle_step / sm_scale_step; 旧版文件只在
+        // yaml 的 training_params 里有记录 (下方回退去读); 两处都没有则按自动步长。
+        double angStep = -1, sclStep = -1;
         if (const Jv* lv = root.find("sm_angle_range"); lv && lv->isArr() && lv->arr.size() >= 2) {
             angStart = lv->arr[0].asNum(); angExtent = lv->arr[1].asNum();
         }
         if (const Jv* lv = root.find("sm_scale_range"); lv && lv->isArr() && lv->arr.size() >= 2) {
             sclMin = lv->arr[0].asNum(); sclMax = lv->arr[1].asNum();
         }
+        if (const Jv* v = root.find("sm_angle_step"); v && v->isNum()) angStep = v->num;
+        if (const Jv* v = root.find("sm_scale_step"); v && v->isNum()) sclStep = v->num;
+        {
+            double num = 0;
+            if (angStep < 0 && yamlNumber(ytxt, "angle_step", num)) angStep = num;
+            if (sclStep < 0 && yamlNumber(ytxt, "scale_step", num)) sclStep = num;
+        }
+        if (angStep < 0) angStep = 0;   // 无记录 -> 自动步长
+        if (sclStep < 0) sclStep = 0;
         if (tp && tp->isObj()) {
             if (const Jv* v = tp->find("feature_num"); v && v->isNum()) featureNum = v->num;
             if (const Jv* v = tp->find("pyramid_levels"); v && v->isArr()) {
@@ -908,7 +950,7 @@ SBM_API const char* sbm_add_template_class(void* handle, const char* path,
         P.strong_thresh = strong;
         P.angle_start = angStart;
         P.angle_extent = angExtent;
-        P.angle_step = angStep;
+        P.angle_step = angStep;     // 与训练时一致 (见上方步长来源说明)
         P.scale_start = sclMin;
         P.scale_end = sclMax;
         P.scale_step = sclStep;
@@ -1116,12 +1158,11 @@ SBM_API int sbm_estimate_thresholds(void* handle, const sbm_image_t* image, cons
             sbm_train_params_t P = estimateTrainParams(featureNum, levelCount, strongOut, weakOut);
             int tplId = h->mm.addTemplate(gray, &r, &fullMask, mapTrainParams(P), "$estimate$", nullptr);
             if (tplId >= 0) {
+                // 单位姿 (0°, 不缩放) 自匹配: 位姿范围取自 P (estimateTrainParams 已设
+                // angle_extent=0 / scale_start=scale_end), 匹配期只放宽分数阈值
                 MatcherParams fp;
                 fp.minScore = 0.0001;
                 fp.maxMatches = 1;
-                fp.angleStart = 0.0;
-                fp.angleExtent = 0;   // 单位姿 (0°) 自匹配
-                fp.useScale = false;
                 const ShapeMatcher* s = h->mm.get(tplId);
                 std::vector<MatchResult> rs = s->find(gray, &fp, nullptr);
                 if (!rs.empty()) selfScore = rs[0].score * 100.0;
@@ -1224,7 +1265,6 @@ SBM_API int sbm_match(void* handle, const sbm_image_t* image, double score_thres
         int pool = max_matches > 0 ? std::min(1024, max_matches * 4 + 16) : 256;
         MP.maxMatches = pool;
         MP.maxOverlap = 0.35;          // 仅去掉 1~2px 网格近重复, 保留相邻真目标
-        MP.useScale = true;
         MP.verifyNCC = false;
         MP.useIcp = false;             // ICP 在 NMS/截断后逐结果精化 (与上游顺序一致)
 

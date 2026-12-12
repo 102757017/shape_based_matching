@@ -92,6 +92,7 @@ struct ShapeMatcher::Impl {
 
     // 缩放网格: 与角度同理遂层加倍, 锚点在 [scaleMin, scaleMax] 中点
     double stepS0 = 0.02;  // 第 0 层缩放步长 (创建时自动计算)
+    bool flipDir = false;  // PolarityOpposite: 模型方向已取反 (评分按"相同"处理, 极性判定时还原)
     double scaleStepAt(int level) const { return stepS0 * std::pow(2.0, level); }
     std::vector<double> scaleGrid(int level) const {
         if (!P.useScale) return {1.0};
@@ -149,6 +150,9 @@ struct ShapeMatcher::Impl {
 };
 
 // ---------------- 评分核 ----------------
+// 模板参数 kAbs 对应极性"任意" (PolarityIgnore): 逐点取 |dot|, 方向相反同样计分。
+// kAbs=false 即原评分内核 (max(0, dot)), 指令序列与算术逐位不变 —— "相同"极性直接走它,
+// "相反"极性在建模时把模型方向取反后同样走它。
 // 早期终止: 每 8 点检查一次"部分和均值", 低于 ref-margin 立即放弃。
 // 背景/杂乱位置的均值在 8~16 点即收敛到噪声水平 (~0.05~0.25), 远早于跑完全部点;
 // margin 随点数增加而收紧 (前 8 点波动大, 放宽到 0.25), 保证真匹配不会被误杀。
@@ -177,6 +181,7 @@ static inline float hsum128(__m128 v) {
 // AVX2: clamp+mask gather —— 越界索引 clamp 到合法域后用比较掩码将贡献置零,
 // 分数语义与标量版完全一致 (越界点按 0 分计入分母 n)。
 #ifdef SM_X86
+template <bool kAbs>
 SM_TARGET_AVX2
 static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, int ty, float ref, bool* aborted) {
     const int n = m.n;
@@ -201,6 +206,7 @@ static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, in
         const __m256 vgy = _mm256_i32gather_ps(gdy, vcl, 4);
         __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
         vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
+        if constexpr (kAbs) vd = _mm256_andnot_ps(vzero, vd);   // 极性"任意": |dot|
         vd = _mm256_and_ps(_mm256_max_ps(vd, vzero), _mm256_castsi256_ps(vmask));
         vsum = _mm256_add_ps(vsum, vd);
         const int c = i + 8;
@@ -212,17 +218,19 @@ static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, in
         if ((unsigned)x < (unsigned)g.w && (unsigned)y < (unsigned)g.h) {
             const size_t k = (size_t)y * g.w + x;
             const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
-            if (d > 0.f) tail += d;
+            if constexpr (kAbs) tail += std::fabs(d);
+            else if (d > 0.f) tail += d;
         }
     }
     *aborted = false;
     return (hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1))) + tail) / (float)n;
 }
 #endif
+template <bool kAbs>
 static inline float scoreSafe(const GradField& g, const RotNN& m, int tx, int ty, float ref, bool* aborted) {
 #ifdef SM_X86
     static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && detail::cpuHasAVX2FMA();
-    if (kAVX2) return scoreSafeAVX2(g, m, tx, ty, ref, aborted);
+    if (kAVX2) return scoreSafeAVX2<kAbs>(g, m, tx, ty, ref, aborted);
 #endif
     const int n = m.n;
     const int16_t* __restrict ix = m.ix.data();
@@ -238,7 +246,8 @@ static inline float scoreSafe(const GradField& g, const RotNN& m, int tx, int ty
         if ((unsigned)x < (unsigned)w && (unsigned)y < (unsigned)h) {
             const size_t k = (size_t)y * w + x;
             const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
-            if (d > 0.f) sum += d;  // 负值截断 -> 抗遮挡/抗杂乱
+            if constexpr (kAbs) sum += std::fabs(d);
+            else if (d > 0.f) sum += d;  // 负值截断 -> 抗遮挡/抗杂乱
         }
         if ((i & 7) == 7) {
             const int c = i + 1;
@@ -250,6 +259,7 @@ static inline float scoreSafe(const GradField& g, const RotNN& m, int tx, int ty
 }
 
 // 无边界检查版 (金字塔层字段已加 pad, off[] 预计算) —— 顶层扫描/精化层主力内核
+template <bool kAbs>
 static inline float scorePadScalar(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
     const int n = m.n;
     const int32_t* __restrict off = m.off.data();
@@ -262,7 +272,8 @@ static inline float scorePadScalar(const GradField& g, const RotNN& m, int base,
     for (; i < n; ++i) {
         const size_t k = (size_t)(base + off[i]);
         const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
-        if (d > 0.f) sum += d;
+        if constexpr (kAbs) sum += std::fabs(d);
+        else if (d > 0.f) sum += d;
         if ((i & 7) == 7) {
             const int c = i + 1;
             if (sum < (float)c * (ref - abortMargin(c))) { *aborted = true; return -1.f; }
@@ -273,6 +284,7 @@ static inline float scorePadScalar(const GradField& g, const RotNN& m, int base,
 }
 
 // 完整评分 (padded, 无提前终止) —— 区分度分析/需要精确名次时使用
+template <bool kAbs>
 static inline float scoreFullPad(const GradField& g, const RotNN& m, int base) {
     const int n = m.n;
     const int32_t* __restrict off = m.off.data();
@@ -284,13 +296,15 @@ static inline float scoreFullPad(const GradField& g, const RotNN& m, int base) {
     for (int i = 0; i < n; ++i) {
         const size_t k = (size_t)(base + off[i]);
         const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
-        if (d > 0.f) sum += d;
+        if constexpr (kAbs) sum += std::fabs(d);
+        else if (d > 0.f) sum += d;
     }
     return sum / (float)n;
 }
 
 #ifdef SM_X86
 // AVX2 gather + FMA 版 scorePad: 8 点/迭代, 运行时 CPU 检测后启用
+template <bool kAbs>
 SM_TARGET_AVX2
 static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
     const int n = m.n;
@@ -310,6 +324,7 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
         const __m256 vgy = _mm256_i32gather_ps(gdy, vidx, 4);
         __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
         vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
+        if constexpr (kAbs) vd = _mm256_andnot_ps(vzero, vd);
         vsum = _mm256_add_ps(vsum, _mm256_max_ps(vd, vzero));
         const int c = i + 8;
         const float s = hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1)));
@@ -318,7 +333,8 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
     for (; i < n; ++i) {
         const size_t k = (size_t)(base + off[i]);
         const float d = mdx[i] * gdx[k] + mdy[i] * gdy[k];
-        if (d > 0.f) tail += d;
+        if constexpr (kAbs) tail += std::fabs(d);
+        else if (d > 0.f) tail += d;
     }
     *aborted = false;
     return (hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1))) + tail) / (float)n;
@@ -326,12 +342,13 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
 #endif
 
 // 分发: 优先 AVX2, 否则标量 (环境变量 SM_NO_AVX2=1 可强制标量, 用于 A/B 验证)
+template <bool kAbs>
 static float scorePad(const GradField& g, const RotNN& m, int base, float ref, bool* aborted) {
 #ifdef SM_X86
     static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && detail::cpuHasAVX2FMA();
-    if (kAVX2) return scorePadAVX2(g, m, base, ref, aborted);
+    if (kAVX2) return scorePadAVX2<kAbs>(g, m, base, ref, aborted);
 #endif
-    return scorePadScalar(g, m, base, ref, aborted);
+    return scorePadScalar<kAbs>(g, m, base, ref, aborted);
 }
 
 // ---------------- 顶层行扫累加评分 (借鉴 LINEMOD similarity 的累加图思想) ----------------
@@ -346,6 +363,7 @@ static float scorePad(const GradField& g, const RotNN& m, int base, float ref, b
 //   (ty+padTop+iy) in [padTop-rTop, padTop+H0-1+rTop] 恒在 [0, g.h) 内,
 //   列同理 -> 免边界检查。调用方必须维持该 pad 约定 (find() 中已满足)。
 #if defined(SM_X86)
+template <bool kAbs>
 SM_TARGET_AVX2
 static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
                            int W0, int H0, std::vector<float>& acc) {
@@ -375,17 +393,20 @@ static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
                 __m256 va = _mm256_loadu_ps(a + tx);
                 __m256 d = _mm256_mul_ps(vax, _mm256_loadu_ps(s1 + tx));
                 d = _mm256_fmadd_ps(vay, _mm256_loadu_ps(s2 + tx), d);
-                va = _mm256_add_ps(va, _mm256_max_ps(d, vzero));
+                if constexpr (kAbs) va = _mm256_add_ps(va, _mm256_andnot_ps(vzero, d));
+                else va = _mm256_add_ps(va, _mm256_max_ps(d, vzero));
                 _mm256_storeu_ps(a + tx, va);
             }
             for (; tx < W0; ++tx) {
                 const float d = ax * s1[tx] + ay * s2[tx];
-                a[tx] += d > 0.f ? d : 0.f;
+                if constexpr (kAbs) a[tx] += std::fabs(d);
+                else a[tx] += d > 0.f ? d : 0.f;
             }
         }
     }
 }
 #endif
+template <bool kAbs>
 static void scanTopRowScalar(const GradField& g, const RotNN& m, int padTop,
                              int W0, int H0, std::vector<float>& acc) {
     const int Wp = g.w;
@@ -408,18 +429,20 @@ static void scanTopRowScalar(const GradField& g, const RotNN& m, int padTop,
             float* a = acc.data() + (size_t)ty * W0;
             for (int tx = 0; tx < W0; ++tx) {
                 const float d = ax * s1[tx] + ay * s2[tx];
-                if (d > 0.f) a[tx] += d;
+                if constexpr (kAbs) a[tx] += std::fabs(d);
+                else if (d > 0.f) a[tx] += d;
             }
         }
     }
 }
+template <bool kAbs>
 static void scanTopRow(const GradField& g, const RotNN& m, int padTop,
                        int W0, int H0, std::vector<float>& acc) {
 #ifdef SM_X86
     static const bool kAVX2 = !std::getenv("SM_NO_AVX2") && detail::cpuHasAVX2FMA();
-    if (kAVX2) return scanTopRowAVX2(g, m, padTop, W0, H0, acc);
+    if (kAVX2) return scanTopRowAVX2<kAbs>(g, m, padTop, W0, H0, acc);
 #endif
-    return scanTopRowScalar(g, m, padTop, W0, H0, acc);
+    return scanTopRowScalar<kAbs>(g, m, padTop, W0, H0, acc);
 }
 
 // 字段加 pad 零边界 (供免边界检查内核使用)
@@ -438,6 +461,7 @@ static void padField(const GradField& in, int pad, GradField& out) {
 // 双线性评分 (原图层亚像素)
 // 注: 曾试过 AVX2 gather 版 (8 点/批), 结果逐位一致但耗时无改善甚至略慢——
 // 模型点随机分布使 gather 延迟主导, 且此阶段仅占全帧 ~10%, 故保留标量版。
+template <bool kAbs>
 static float scoreBilinear(const GradField& g, const RotF& m, float tx, float ty) {
     const int n = m.n;
     const float* __restrict px = m.px.data();
@@ -450,7 +474,8 @@ static float scoreBilinear(const GradField& g, const RotF& m, float tx, float ty
         const float gx = bilinear(g.dx.data(), g.w, g.h, x, y);
         const float gy = bilinear(g.dy.data(), g.w, g.h, x, y);
         const float d = mdx[i] * gx + mdy[i] * gy;
-        if (d > 0.f) sum += d;
+        if constexpr (kAbs) sum += std::fabs(d);
+        else if (d > 0.f) sum += d;
     }
     return sum / (float)n;
 }
@@ -504,8 +529,11 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Mat
 bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Image8& templMaskIn,
                                const MatcherParams& p, std::string* err) {
     auto fail = [&](const std::string& msg) { if (err) *err = msg; return false; };
+    if (p.polarity != PolaritySame && p.polarity != PolarityIgnore && p.polarity != PolarityOpposite)
+        return fail("invalid polarity");
     Impl& I = *impl_;
     I.P = p;
+    I.flipDir = (p.polarity == PolarityOpposite);   // "相反": 模型方向取反, 评分仍按"相同"进行
     I.roi = roiIn;
     if (!I.roi.valid()) I.roi = autoPartRoi(templ, 8);  // 自动 ROI: Otsu + 最大暗色连通域
     I.roi.x = std::max(0, I.roi.x);
@@ -639,6 +667,13 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
         EdgePointSet e = (l == 0) ? std::move(e0) : cannyPoints(pyr[l], (float)I.P.minContrast, I.P.minEdgeLen);
         filterByMask(e, l);
         size_t cnt = e.size();
+        if (cnt < 10 && l >= 2) {
+            // 粗层点数枯竭: 掩膜/排除区吃掉了大部分模型, 有效尺寸撑不起这一层 (层数是按 ROI
+            // 尺寸定的)。砍掉本层及更粗的层, 让层数退到有效尺寸能支撑的深度, 而不是整次建模失败。
+            I.L = l;
+            I.lv.resize(l);
+            break;
+        }
         if (cnt < 10) return fail("too few edge points at pyramid level");
 
         // 超上限时: 幅值降序 + 空间最小间距贪心抽样
@@ -691,8 +726,8 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
             int i = idx[k];
             Lv.px[k] = (float)(e.x[i] - oxl);
             Lv.py[k] = (float)(e.y[i] - oyl);
-            Lv.dx[k] = e.gx[i];
-            Lv.dy[k] = e.gy[i];
+            Lv.dx[k] = I.flipDir ? -e.gx[i] : e.gx[i];
+            Lv.dy[k] = I.flipDir ? -e.gy[i] : e.gy[i];
         }
         // Fisher-Yates 确定性打乱 (统一索引置换, 保持 位置<->方向 配对关系)
         // -> 贪心评分的点序无空间偏差, 早期终止更有效
@@ -766,7 +801,11 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
             if (ddx * ddx + ddy * ddy < 0.64 * rTop * rTop) continue;  // 排除真实位姿附近
             const double ang = I.angleAt(topL, (int)nrng.next((uint32_t)nangT));
             I.buildRotNN(I.lv[topL], deg2rad(ang), 1.0, rot, tf.w);
-            scores.push_back(scoreFullPad(tf, rot, (ty + padT) * tf.w + (tx + padT)));
+            // 噪声水平随极性口径而变 ("任意"取 |dot|, 背景均值约翻倍), 须用同一评分核统计
+            const double sc = (p.polarity == PolarityIgnore)
+                                  ? scoreFullPad<true>(tf, rot, (ty + padT) * tf.w + (tx + padT))
+                                  : scoreFullPad<false>(tf, rot, (ty + padT) * tf.w + (tx + padT));
+            scores.push_back((float)sc);
         }
         if (scores.size() >= 50) {
             std::sort(scores.begin(), scores.end());
@@ -805,7 +844,10 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
             for (size_t i = 0; i < blur.data.size(); ++i) {
                 float v = blur.data[i] * alpha[k];
                 int iv = (int)(v + 0.5f);
-                deg.data[i] = (uint8_t)std::min(255, std::max(0, iv));
+                iv = std::min(255, std::max(0, iv));
+                // 极性"相反"的模板对应的是亮度反转的场景: 自匹配图也必须反转, 否则自检恒为 0 分,
+                // 既给出无意义的鲁棒分, 又会误触发下方的"降档重建"
+                deg.data[i] = (uint8_t)(I.flipDir ? 255 - iv : iv);
             }
             MatcherParams fp = I.P;   // 继承角度/缩放搜索设置, 只覆盖自匹配行为参数
             fp.minScore = 0.12;       // 足够低以捕捉严重退化下的真实得分 (背景噪声≈0.05)
@@ -834,7 +876,8 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
             MatcherParams p2 = p;
             p2.minContrast = I.P.minContrast * 0.5;
             p2.robustCheck = true;
-            return createModel(templ, I.roi, p2, err);
+            // 重建必须带上原始掩膜: 丢了它, 排除区的特征点会在降档后重新混进模型
+            return createModel(templ, I.roi, templMaskIn, p2, err);
         }
     }
 
@@ -847,6 +890,7 @@ bool ShapeMatcher::createModel(const Image8& templ, const Rect& roiIn, const Ima
     I.rep.angleStep0 = I.step0;
     I.rep.angleStepTop = I.stepAt(I.L - 1);
     I.rep.scaleStep0 = I.stepS0;
+    I.rep.polarity = I.P.polarity;
     I.rep.minContrast = I.P.minContrast;
     I.rep.minEdgeLen = I.P.minEdgeLen;
     I.rep.maxPointsL0 = I.P.maxPointsL0;
@@ -918,17 +962,14 @@ void prepareSearch(const Image8& searchImg, int levels, double maxR0, float sear
 }
 
 // ---------------- 搜索匹配 ----------------
-// 搜索行为参数合并: fp 覆盖模板训练参数; angle/scale 范围为 0 时沿用模板训练值
+// 搜索行为参数合并: fp 只覆盖搜索行为参数; 位姿搜索范围 (角度/缩放) 与极性
+// 由模板训练参数唯一决定, 匹配期不再重复指定。
 static MatcherParams mergeFindParams(const MatcherParams& base, double suggestMinScore,
                                      const MatcherParams* fp) {
     MatcherParams P = base;
     if (fp) {
         // 允许覆盖搜索行为参数
         P.minScore = fp->minScore; P.maxMatches = fp->maxMatches; P.maxOverlap = fp->maxOverlap;
-        if (fp->angleExtent > 0) { P.angleStart = fp->angleStart; P.angleExtent = fp->angleExtent; }
-        P.scaleStep = fp->scaleStep;
-        if (!fp->useScale) P.useScale = false;
-        else if (fp->scaleMin > 0 && fp->scaleMax > fp->scaleMin) { P.useScale = true; P.scaleMin = fp->scaleMin; P.scaleMax = fp->scaleMax; }
         P.threads = fp->threads; P.verbose = fp->verbose;
     }
     // minScore <= 0 = 自动: 使用创建模版时的区分度分析建议值
@@ -938,7 +979,7 @@ static MatcherParams mergeFindParams(const MatcherParams& base, double suggestMi
 }
 
 std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const MatcherParams* fp,
-                                            const Image8* dysm) const {
+                                            const Image8* dysm, const Image8* region) const {
     const Impl& I = *impl_;
     MatcherParams P = mergeFindParams(I.P, I.rep.suggestMinScore, fp);
     int Ls = I.L;
@@ -966,9 +1007,8 @@ std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const Match
         }
     }
     if (dysm) applyDysmToFields(*dysm, fields, padOf, Ls, searchImg.w, searchImg.h);
-    (void)0;
     if (P.verbose) std::printf("[time] fields: %.1f ms\n", nowMs() - _t0);
-    return findCore(fields, padOf, P);
+    return findCore(fields, padOf, P, region);
 }
 
 // 在共享 PreparedSearch 上查找 (多模板: 金字塔/梯度场只建一次)
@@ -976,13 +1016,25 @@ std::vector<MatchResult> ShapeMatcher::findPrepared(const PreparedSearch& ps, co
     const Impl& I = *impl_;
     if (ps.L < I.L || (int)ps.fields.size() < I.L || (int)ps.padOf.size() < I.L) return {};
     MatcherParams P = mergeFindParams(I.P, I.rep.suggestMinScore, fp);
-    return findCore(ps.fields, ps.padOf, P);
+    return findCore(ps.fields, ps.padOf, P, ps.region);
 }
 
-// 核心匹配流程: 顶层穷尽扫描 -> 逐层精化 -> 原图层亚像素 -> 重叠抑制
+// 核心匹配流程: 顶层穷尽扫描 -> 逐层精化 -> 原图层亚像素 -> 重叠抑制。
+// 极性"任意"走 |dot| 评分内核 (kAbs=true); "相同"/"相反"共用原内核 (相反已在建模时把
+// 方向取反)。按模板参数编译期分派, 热循环内无分支。
 std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fields,
                                                 const std::vector<int>& padOf,
-                                                const MatcherParams& P) const {
+                                                const MatcherParams& P,
+                                                const Image8* region) const {
+    if (P.polarity == PolarityIgnore) return findCoreT<true>(fields, padOf, P, region);
+    return findCoreT<false>(fields, padOf, P, region);
+}
+
+template <bool kAbs>
+std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& fields,
+                                                  const std::vector<int>& padOf,
+                                                  const MatcherParams& P,
+                                                  const Image8* region) const {
     const Impl& I = *impl_;
     const int nt = P.threads > 0 ? P.threads : std::max(1, (int)std::thread::hardware_concurrency());
     const int L = I.L, top = L - 1;
@@ -1024,6 +1076,28 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                               (bitsOf(I.stepAt(top)) << 7) ^
                               (P.useScale ? 0x8000u : 0u) ^
                               ((uint64_t)nang << 8) ^ ((uint64_t)nsc << 9);
+    // ---- 搜索区域 (region): 只限制候选位置, 不屏蔽梯度, 目标本体可以跨出区域 ----
+    // 判据: ROI 中心 (随位姿旋转/缩放) 落在非 0 像素上。顶层按"预测的 ROI 中心"粗筛候选, 结果阶段按
+    // 最终 ROI 中心精确判定。粗筛用 max-pool 到顶层的区域 (格内任一像素可搜索即通过): 容差一个顶层
+    // 格子, 逐层精化的位移远小于它, 不会误杀区域边缘的真实目标。
+    const double ccx = I.roi.w * 0.5, ccy = I.roi.h * 0.5;  // ROI 中心 (裁剪坐标)
+    const double scTop = std::pow(2.0, top);
+    std::vector<Image8> regionPyr;
+    const Image8* regionTop = nullptr;
+    if (region && region->w == fields[0].w && region->h == fields[0].h && !region->data.empty()) {
+        regionPyr.push_back(*region);
+        for (int l = 1; l <= top; ++l) regionPyr.push_back(maxPool2(regionPyr.back()));
+        regionTop = &regionPyr[top];
+    }
+    auto regionAllowsTop = [&](float tx, float ty, double ang, double s) -> bool {
+        if (!regionTop) return true;
+        // 预测第 0 层 ROI 中心 = 旋转中心 + s * R(ang) * (ROI 中心 - 旋转中心)
+        const double th = deg2rad(ang);
+        const double px = tx * scTop + s * (std::cos(th) * (ccx - I.origin0x) - std::sin(th) * (ccy - I.origin0y));
+        const double py = ty * scTop + s * (std::sin(th) * (ccx - I.origin0x) + std::cos(th) * (ccy - I.origin0y));
+        const int gx = (int)std::floor(px / scTop), gy = (int)std::floor(py / scTop);
+        return gx >= 0 && gy >= 0 && gx < regionTop->w && gy < regionTop->h && regionTop->at(gx, gy) != 0;
+    };
     if (I.rotKey != cacheKey || (int)I.rotCacheTop.size() != nang * nsc) {
         Impl& Im = const_cast<Impl&>(I);
         Im.rotCacheTop.resize((size_t)nang * nsc);
@@ -1043,7 +1117,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
             const RotNN& rot = I.rotCacheTop[(size_t)ai * nsc + si]; ++si;
             // 行扫累加: 点主序, 一个 (角度,缩放) 组合的全部位置一次算完。
             // 无早退 (顶层点少且字段驻留 L1, 全量计算仍快于逐位置 gather+早退)
-            scanTopRow(ftop, rot, padTop, W0, H0, acc);
+            scanTopRow<kAbs>(ftop, rot, padTop, W0, H0, acc);
             // 候选收集: 阈值预乘点数免逐像素除法 + 3x3 局部极大
             // (同组合内非极大者必然被 1px 内的更高峰在 nmsCands 中抑制或为坡肩,
             //  提前丢弃减少 nmsCands 输入规模; 多目标由不同角度组合各自出峰)
@@ -1063,7 +1137,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                         isMax = (rowU[xx] <= v) && (row[xx] <= v) && (rowD[xx] <= v) && isMax;
                     if (!isMax) continue;
                     const float sc = v / nTopPts;
-                    if (sc >= minScore)
+                    if (sc >= minScore && regionAllowsTop((float)tx, (float)ty, ang, s))
                         out.push_back(Cand{(float)tx, (float)ty, (float)ang, (float)s, sc});
                 }
             }
@@ -1123,7 +1197,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                         const int txi = cx + dx;
                         if (txi < 0 || txi >= Wl) continue;
                         bool ab = false;
-                        const float sc = scorePad(f, rot, rb + txi, minScore, &ab);
+                        const float sc = scorePad<kAbs>(f, rot, rb + txi, minScore, &ab);
                         if (!ab && sc > aBest) { aBest = sc; bdx = dx; bdy = dy; }
                     }
                 }
@@ -1141,7 +1215,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                     I.buildRotNN(lv, deg2rad(ang), s, rot, f.w);
                     if (bty0 < 0 || bty0 >= Hl || btx0 < 0 || btx0 >= Wl) continue;
                     bool ab = false;
-                    const float sc = scorePad(f, rot, rowBaseL[bty0] + btx0, minScore, &ab);
+                    const float sc = scorePad<kAbs>(f, rot, rowBaseL[bty0] + btx0, minScore, &ab);
                     if (!ab && sc > bestScore) { bestScore = sc; bAng = ang; bS = s; }
                 }
             }
@@ -1160,7 +1234,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                             const int txi = txF + dx;
                             if (txi < 0 || txi >= Wl) continue;
                             bool ab = false;
-                            const float sc = scorePad(f, rot, rb + txi, minScore, &ab);
+                            const float sc = scorePad<kAbs>(f, rot, rb + txi, minScore, &ab);
                             if (!ab && sc > cBest) { cBest = sc; cdx = dx; cdy = dy; }
                         }
                     }
@@ -1220,7 +1294,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
             for (int dy = -2; dy <= 2; ++dy)
                 for (int dx = -2; dx <= 2; ++dx) {
                     bool ab = false;
-                    const float sc = scoreSafe(f0, rot, tx0 + dx, ty0 + dy, minScore, &ab);
+                    const float sc = scoreSafe<kAbs>(f0, rot, tx0 + dx, ty0 + dy, minScore, &ab);
                     if (!ab && sc > aBest) { aBest = sc; bdx = dx; bdy = dy; }
                 }
             if (aBest < 0) return;
@@ -1234,7 +1308,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                 const double s = I.clampScale((double)c.scale + ks * stepS0);
                 I.buildRotNN(lv0, deg2rad(ang), s, rot, f0.w, nInt0);
                 bool ab = false;
-                const float sc = scoreSafe(f0, rot, btx, bty, minScore, &ab);
+                const float sc = scoreSafe<kAbs>(f0, rot, btx, bty, minScore, &ab);
                 if (!ab && sc > bestScore) { bestScore = sc; bAng = ang; bS = s; }
             }
         }
@@ -1248,7 +1322,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
                 for (int dy = -2; dy <= 2; ++dy)
                     for (int dx = -2; dx <= 2; ++dx) {
                         bool ab = false;
-                        const float sc = scoreSafe(f0, rot, btx + dx, bty + dy, minScore, &ab);
+                        const float sc = scoreSafe<kAbs>(f0, rot, btx + dx, bty + dy, minScore, &ab);
                         if (!ab && sc > cBest) { cBest = sc; cdx = dx; cdy = dy; }
                     }
                 bestScore = cBest;
@@ -1261,12 +1335,12 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
         const double sc0 = (double)best.scale;
         RotF rf;
         I.buildRotF(lv0, th, sc0, rf, nSub0);
-        float S0 = scoreBilinear(f0, rf, best.x, best.y);
+        float S0 = scoreBilinear<kAbs>(f0, rf, best.x, best.y);
         // x / y
-        float Sxp = scoreBilinear(f0, rf, best.x + 1.f, best.y);
-        float Sxm = scoreBilinear(f0, rf, best.x - 1.f, best.y);
-        float Syp = scoreBilinear(f0, rf, best.x, best.y + 1.f);
-        float Sym = scoreBilinear(f0, rf, best.x, best.y - 1.f);
+        float Sxp = scoreBilinear<kAbs>(f0, rf, best.x + 1.f, best.y);
+        float Sxm = scoreBilinear<kAbs>(f0, rf, best.x - 1.f, best.y);
+        float Syp = scoreBilinear<kAbs>(f0, rf, best.x, best.y + 1.f);
+        float Sym = scoreBilinear<kAbs>(f0, rf, best.x, best.y - 1.f);
         double dxs = parabolaOffset(Sxm, S0, Sxp, 1.0, 0.9);
         double dys = parabolaOffset(Sym, S0, Syp, 1.0, 0.9);
         // 角度
@@ -1274,8 +1348,8 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
         RotF rfAp, rfAm;
         I.buildRotF(lv0, th + stepRad, sc0, rfAp, nSub0);
         I.buildRotF(lv0, th - stepRad, sc0, rfAm, nSub0);
-        float SAp = scoreBilinear(f0, rfAp, best.x, best.y);
-        float SAm = scoreBilinear(f0, rfAm, best.x, best.y);
+        float SAp = scoreBilinear<kAbs>(f0, rfAp, best.x, best.y);
+        float SAm = scoreBilinear<kAbs>(f0, rfAm, best.x, best.y);
         double dang = parabolaOffset(SAm, S0, SAp, stepA0, stepA0);
         // 缩放
         double dangS = 0;
@@ -1283,9 +1357,9 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
             RotF rfSp, rfSm;
             I.buildRotF(lv0, th, std::max(P.scaleMin, sc0 - stepS0), rfSm, nSub0);
             I.buildRotF(lv0, th, std::min(P.scaleMax, sc0 + stepS0), rfSp, nSub0);
-            float SSp = scoreBilinear(f0, rfSp, best.x, best.y);
+            float SSp = scoreBilinear<kAbs>(f0, rfSp, best.x, best.y);
             float SS0 = S0;  // (rf, best.x, best.y) 与上方 S0 同一位姿, 直接复用
-            float SSmm = scoreBilinear(f0, rfSm, best.x, best.y);
+            float SSmm = scoreBilinear<kAbs>(f0, rfSm, best.x, best.y);
             dangS = parabolaOffset(SSmm, SS0, SSp, stepS0, stepS0);
         }
         double fx = (double)best.x + dxs;
@@ -1295,7 +1369,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
         // ---- 3) 最终亚像素得分 ----
         RotF rfFinal;
         I.buildRotF(lv0, deg2rad(fAng), fS, rfFinal, nSub0);
-        float fScore = scoreBilinear(f0, rfFinal, (float)fx, (float)fy);
+        float fScore = scoreBilinear<kAbs>(f0, rfFinal, (float)fx, (float)fy);
         if (fScore < S0) { fScore = S0; }  // 抛物线不应劣化; 保守取优
         out.push_back(Cand{(float)fx, (float)fy, (float)fAng, (float)fS, fScore});
     });
@@ -1313,6 +1387,13 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
     const double dThr = P.maxOverlap * I.diameter;
     for (const Cand& c : cands) {
         if (c.score < minScore) continue;
+        if (region) {   // 搜索区域: 最终 ROI 中心 (取整到像素) 须落在可搜索像素上 (在重叠抑制之前判定)
+            const double th = deg2rad((double)c.ang), s = (double)c.scale;
+            const double px = (double)c.x + s * (std::cos(th) * (ccx - I.origin0x) - std::sin(th) * (ccy - I.origin0y));
+            const double py = (double)c.y + s * (std::sin(th) * (ccx - I.origin0x) + std::cos(th) * (ccy - I.origin0y));
+            const int gx = (int)std::floor(px), gy = (int)std::floor(py);
+            if (gx < 0 || gy < 0 || gx >= region->w || gy >= region->h || region->at(gx, gy) == 0) continue;
+        }
         bool dup = false;
         for (const Cand& k : kept) {
             double dx = (double)c.x - k.x, dy = (double)c.y - k.y;
@@ -1326,7 +1407,6 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
 
     // 位姿 -> MatchResult (x,y = ROI 中心; ox,oy = 旋转中心)
     std::vector<MatchResult> results;
-    const double ccx = I.roi.w * 0.5, ccy = I.roi.h * 0.5;  // ROI 中心 (裁剪坐标)
     for (const Cand& c : kept) {
         MatchResult m;
         m.angleDeg = normAngle((double)c.ang, -180.0, 360.0);
@@ -1338,6 +1418,7 @@ std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fi
         double sn = std::sin(deg2rad(m.angleDeg)) * m.scale;
         m.x = m.ox + cs * (ccx - I.origin0x) - sn * (ccy - I.origin0y);
         m.y = m.oy + sn * (ccx - I.origin0x) + cs * (ccy - I.origin0y);
+        evalPolarity(fields[0], m);   // 极性判定: 按模板原始方向逐点比对, 与所选极性模式无关
         results.push_back(m);
     }
     return results;
@@ -1371,10 +1452,12 @@ double ShapeMatcher::debugScore(const Image8& searchImg, double x, double y, dou
         const double lx = x / sc, ly = y / sc;
         RotNN rot;
         I.buildRotNN(I.lv[l], deg2rad(angleDeg), scale, rot, f.w);
+        const bool absPol = (I.P.polarity == PolarityIgnore);   // 与 find 同一极性口径
         double v;
         if (l >= 1) {
             const int tx = (int)std::lround(lx), ty = (int)std::lround(ly);
-            v = scoreFullPad(f, rot, (ty + pad) * f.w + (tx + pad));
+            v = absPol ? scoreFullPad<true>(f, rot, (ty + pad) * f.w + (tx + pad))
+                       : scoreFullPad<false>(f, rot, (ty + pad) * f.w + (tx + pad));
         } else {
             // L0 无 pad: 手动全量评分 (带边界检查, 不早停)
             const int tx = (int)std::lround(lx), ty = (int)std::lround(ly);
@@ -1384,7 +1467,8 @@ double ShapeMatcher::debugScore(const Image8& searchImg, double x, double y, dou
                 if ((unsigned)xx < (unsigned)f.w && (unsigned)yy < (unsigned)f.h) {
                     const size_t k = (size_t)yy * f.w + xx;
                     const float d = rot.dx[i] * f.dx[k] + rot.dy[i] * f.dy[k];
-                    if (d > 0.f) sum += d;
+                    if (absPol) sum += std::fabs(d);
+                    else if (d > 0.f) sum += d;
                 }
             }
             v = sum / (float)rot.n;
@@ -1445,7 +1529,40 @@ double ShapeMatcher::verifyNCC(const Image8& searchImg, const MatchResult& m) co
     double cov = sAB - sA * sB / n;
     double vA = sAA - sA * sA / n, vB = sBB - sB * sB / n;
     if (vA <= 1e-9 || vB <= 1e-9) return -2;
-    return cov / std::sqrt(vA * vB);
+    double r = cov / std::sqrt(vA * vB);
+    // 按模板极性口径解读: "相反"时场景亮度整体反转, 相关系数取负;
+    // "任意"时两种极性都算外观一致, 取绝对值
+    if (I.P.polarity == PolarityOpposite) r = -r;
+    else if (I.P.polarity == PolarityIgnore) r = std::fabs(r);
+    return r;
+}
+
+// ---------------- 极性判定 ----------------
+// 在结果位姿处把模板第 0 层特征点投到搜索图, 逐点比较"模板方向 (还原为建模前的
+// 原始方向)"与"搜索图梯度方向"的点积符号:
+//   polarityAgreement = 点积 > 0 的点 / 场景侧有响应的点   (有响应 = 梯度场非零)
+//   polarity = 一致率 >= 0.5 ? +1 (同模板极性) : -1 (反极性); 全部无响应则无法判断
+void ShapeMatcher::evalPolarity(const GradField& f0, MatchResult& m) const {
+    const Impl& I = *impl_;
+    m.polarity = 0;
+    m.polarityAgreement = -1;
+    if (I.lv.empty() || f0.w <= 0 || f0.h <= 0) return;
+    RotF rf;
+    I.buildRotF(I.lv[0], deg2rad(m.angleDeg), m.scale, rf, 1200);   // 与亚像素评分同一批点
+    if (I.flipDir) for (int i = 0; i < rf.n; ++i) { rf.dx[i] = -rf.dx[i]; rf.dy[i] = -rf.dy[i]; }
+    const float tx = (float)m.ox, ty = (float)m.oy;
+    int valid = 0, agree = 0;
+    for (int i = 0; i < rf.n; ++i) {
+        const float x = tx + rf.px[i], y = ty + rf.py[i];
+        const float gx = bilinear(f0.dx.data(), f0.w, f0.h, x, y);
+        const float gy = bilinear(f0.dy.data(), f0.w, f0.h, x, y);
+        if (gx == 0.f && gy == 0.f) continue;   // 搜索侧无响应 (低于 searchMinContrast 或被屏蔽)
+        ++valid;
+        if (rf.dx[i] * gx + rf.dy[i] * gy > 0.f) ++agree;
+    }
+    if (valid == 0) return;
+    m.polarityAgreement = (double)agree / (double)valid;
+    m.polarity = (2 * agree >= valid) ? 1 : -1;
 }
 
 // ---------------- 访问器 ----------------

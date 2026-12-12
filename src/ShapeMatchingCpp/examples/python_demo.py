@@ -3,9 +3,9 @@
 # python_demo.py - ShapeMatchC C ABI 的 Python ctypes 调用示例
 #
 # 功能与 examples/c_demo/main.c 相同: 多模板 + 模板掩膜 + 搜索屏蔽区域 +
-# ICP 精化 + NCC 验证, 证明该 C ABI 可从任意支持 FFI 的语言调用。
+# ICP 精化 + NCC 验证 + 极性设置, 证明该 C ABI 可从任意支持 FFI 的语言调用。
 #
-# 运行: 先构建共享库 build/libshape_match.so (见 README), 然后
+# 运行: 先构建共享库 (见 README), 然后
 #   python3 examples/python_demo.py [model.bmp] [compose_scene.bmp]
 # ===========================================================================
 import ctypes as C
@@ -13,10 +13,18 @@ import os
 import sys
 import time
 
-LIB = os.path.join(os.path.dirname(__file__), "..", "build", "libshape_match.so")
+_DEMO_DIR = os.path.dirname(os.path.abspath(__file__))
+# 仓库内构建产物在 build/bin, 独立构建时在模块自己的 build/ 下
+_LIB_CANDIDATES = [
+    os.path.join(_DEMO_DIR, "..", "..", "..", "build", "bin", "shape_match.dll"),
+    os.path.join(_DEMO_DIR, "..", "..", "..", "build", "bin", "libshape_match.so"),
+    os.path.join(_DEMO_DIR, "..", "build", "shape_match.dll"),
+    os.path.join(_DEMO_DIR, "..", "build", "libshape_match.so"),
+]
+LIB = next((p for p in _LIB_CANDIDATES if os.path.exists(p)), _LIB_CANDIDATES[-1])
 
 
-# ---------------- 结构体定义 (与 ShapeMatchC.h 一致) ----------------
+# ---------------- 结构体定义 (与 ShapeMatchC.h 一致, API v2) ----------------
 class SmcMatch(C.Structure):
     _fields_ = [
         ("template_id", C.c_int),
@@ -26,6 +34,7 @@ class SmcMatch(C.Structure):
         ("score", C.c_double), ("ncc", C.c_double),
         ("icp_fitness", C.c_double), ("icp_rmse", C.c_double),
         ("icp_applied", C.c_int),
+        ("polarity", C.c_int), ("polarity_agreement", C.c_double),
     ]
 
 
@@ -37,6 +46,7 @@ class SmcTplParams(C.Structure):
         ("use_scale", C.c_int),
         ("scale_min", C.c_double), ("scale_max", C.c_double),
         ("scale_step", C.c_double),
+        ("polarity", C.c_int),
         ("min_contrast", C.c_double), ("search_min_contrast", C.c_double),
         ("min_edge_len", C.c_int), ("max_points_l0", C.c_int),
         ("precise", C.c_int), ("robust_check", C.c_int),
@@ -48,13 +58,9 @@ class SmcMatchParams(C.Structure):
     _fields_ = [
         ("min_score", C.c_double), ("max_matches", C.c_int),
         ("max_overlap", C.c_double),
-        ("angle_start", C.c_double), ("angle_extent", C.c_double),
-        ("use_scale", C.c_int),
-        ("scale_min", C.c_double), ("scale_max", C.c_double),
-        ("threads", C.c_int),
         ("use_icp", C.c_int), ("icp_max_iter", C.c_int),
         ("icp_max_corr_dist", C.c_double), ("icp_min_fitness", C.c_double),
-        ("verify_ncc", C.c_int),
+        ("verify_ncc", C.c_int), ("dysm_as_region", C.c_int),
     ]
 
 
@@ -69,6 +75,8 @@ class SmcTplInfo(C.Structure):
         ("points_l0", C.c_int), ("max_points_l0", C.c_int),
         ("min_edge_len", C.c_int),
         ("suggest_min_score", C.c_double), ("robust_score", C.c_double),
+        ("polarity", C.c_int),
+        ("origin_x", C.c_double), ("origin_y", C.c_double),
         ("name", C.c_char * 64),
     ]
 
@@ -129,13 +137,29 @@ def main():
     scene_path = sys.argv[2] if len(sys.argv) > 2 else "results/compose_scene.bmp"
 
     lib = C.CDLL(LIB)
-    lib.smc_create.restype = C.c_void_p
+    # 必须声明 argtypes: 句柄是指针 (64 位), 不声明时 ctypes 按 32 位 int 传参会 OverflowError
+    _H, _P = C.c_void_p, C.c_char_p          # 句柄 / 图像字节缓冲 (bytes 或 None)
+    _IP = C.POINTER(C.c_int)
+    lib.smc_create.restype = _H
+    lib.smc_destroy.argtypes = [_H]
+    lib.smc_tpl_params_init.argtypes = [C.POINTER(SmcTplParams)]
+    lib.smc_match_params_init.argtypes = [C.POINTER(SmcMatchParams)]
+    lib.smc_add_template.argtypes = [_H, _P, C.c_int, C.c_int, C.c_int, _P, C.c_int, _IP,
+                                     C.POINTER(SmcTplParams), _IP]
     lib.smc_add_template.restype = C.c_int
+    lib.smc_match.argtypes = [_H, _P, C.c_int, C.c_int, C.c_int, _P, C.c_int, _IP, C.c_int,
+                              C.POINTER(SmcMatchParams), C.POINTER(SmcMatch), C.c_int, _IP]
     lib.smc_match.restype = C.c_int
+    lib.smc_get_template_info.argtypes = [_H, C.c_int, C.POINTER(SmcTplInfo)]
     lib.smc_get_template_info.restype = C.c_int
+    lib.smc_get_template_range.argtypes = [_H, C.c_int, C.POINTER(C.c_double), C.POINTER(C.c_double)]
     lib.smc_get_template_range.restype = C.c_int
+    lib.smc_refine_icp.argtypes = [_H, C.c_int, _P, C.c_int, C.c_int, C.c_int,
+                                   C.POINTER(SmcMatch), C.POINTER(SmcMatchParams), C.POINTER(SmcIcpResult)]
     lib.smc_refine_icp.restype = C.c_int
+    lib.smc_last_error.argtypes = [_H]
     lib.smc_last_error.restype = C.c_char_p
+    lib.smc_version.argtypes = [C.c_char_p, C.c_int]
     lib.smc_version.restype = C.c_int
 
     timg, tw, th = load_bmp_gray(tpl_path)
@@ -212,20 +236,41 @@ def main():
         print("  #%d tpl=%d score=%.3f x=%.2f y=%.2f ang=%+.2f" %
               (i + 1, r.template_id, r.score, r.x, r.y, r.angle_deg))
 
-    # C: 模板子集 + 角度窄化
-    ids = (C.c_int * 1)(tid2.value)
-    mp3 = SmcMatchParams.from_buffer_copy(mp)
-    mp3.min_score = 0.5
-    mp3.angle_start = -180.0
-    mp3.angle_extent = 120.0
-    mp3.scale_min = 0.90
-    mp3.scale_max = 1.00
-    rc = lib.smc_match(m, simg, sw, sh, sw, None, 0, ids, 1, C.byref(mp3), out, 8, C.byref(n_out))
-    print("\n[C] masked template, angle [-180,-60) -> rc=%d n=%d" % (rc, n_out.value))
+    # B2: 搜索区域 —— 同一块掩膜改为"只限定结果中心", 不屏蔽梯度。
+    #     中心落在掩膜为 0 处的目标被直接排除, 其余结果的得分与 [A] 完全一致
+    mp2r = SmcMatchParams.from_buffer_copy(mp2)
+    mp2r.dysm_as_region = 1
+    rc = lib.smc_match(m, simg, sw, sh, sw, bytes(dysm), sw, None, 0,
+                       C.byref(mp2r), out, 8, C.byref(n_out))
+    print("\n[B2] same mask as search region (dysm_as_region=1) -> rc=%d n=%d" % (rc, n_out.value))
     for i in range(min(n_out.value, 8)):
         r = out[i]
-        print("  #%d tpl=%d score=%.3f x=%.2f y=%.2f ang=%+.2f scale=%.3f" %
-              (i + 1, r.template_id, r.score, r.x, r.y, r.angle_deg, r.scale))
+        print("  #%d tpl=%d score=%.3f x=%.2f y=%.2f ang=%+.2f" %
+              (i + 1, r.template_id, r.score, r.x, r.y, r.angle_deg))
+
+    # C: 极性 —— 场景亮度整体反转后, "相反"极性的模板仍能找到目标
+    #    (角度/缩放范围属于模板训练参数, 匹配期不再窄化)
+    tp3 = SmcTplParams()
+    lib.smc_tpl_params_init(C.byref(tp3))
+    tp3.polarity = 2                       # SM_POLARITY_OPPOSITE
+    tp3.name = b"part_opposite"
+    tid3 = C.c_int(-1)
+    rc = lib.smc_add_template(m, timg, tw, th, tw, None, 0, None, C.byref(tp3), C.byref(tid3))
+    inv = bytes(255 - b for b in simg)
+    mp3 = SmcMatchParams()                   # 与 c_demo 一致: 不开 ICP/NCC, 看内核位姿
+    lib.smc_match_params_init(C.byref(mp3))
+    mp3.max_matches = 4
+    ids1 = (C.c_int * 1)(tid1.value)       # 极性"相同"
+    rc = lib.smc_match(m, inv, sw, sh, sw, None, 0, ids1, 1, C.byref(mp3), out, 8, C.byref(n_out))
+    print("\n[C1] inverted scene, polarity=same -> rc=%d n=%d (expect 0)" % (rc, n_out.value))
+    ids3 = (C.c_int * 1)(tid3.value)       # 极性"相反"
+    rc = lib.smc_match(m, inv, sw, sh, sw, None, 0, ids3, 1, C.byref(mp3), out, 8, C.byref(n_out))
+    print("[C2] inverted scene, polarity=opposite -> rc=%d n=%d" % (rc, n_out.value))
+    for i in range(min(n_out.value, 8)):
+        r = out[i]
+        print("  #%d tpl=%d score=%.3f x=%.2f y=%.2f ang=%+.2f scale=%.3f polarity=%+d(agree=%.2f)"
+              % (i + 1, r.template_id, r.score, r.x, r.y, r.angle_deg, r.scale,
+                 r.polarity, r.polarity_agreement))
 
     # D: 独立 ICP 精化
     mp0 = SmcMatchParams()
@@ -251,7 +296,7 @@ def main():
     times.sort()
     print("\n[E] 2-template match (icp+ncc) median: %.1f ms" % times[reps // 2])
 
-    lib.smc_destroy(C.c_void_p(m))
+    lib.smc_destroy(m)
     print("\ndemo done")
 
 

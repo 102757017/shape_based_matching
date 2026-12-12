@@ -6,7 +6,7 @@
  *   2. 多模板匹配 (一次调用返回全部模板的结果, 跨模板排序去重)
  *   3. 搜索侧屏蔽区域 (dysm): 屏蔽图中不想要的区域
  *   4. ICP 位姿精化 (icp_refined 风格) + 回投 NCC 验证
- *   5. 运行期窄化角度/缩放范围
+ *   5. 极性设置 (模板参数): 场景亮度整体反转后, "相反"极性的模板仍能找到目标
  *
  * 构建: 见 CMakeLists 的 sm_c_demo 目标, 或
  *   gcc examples/c_demo/main.c -Iinclude -Lbuild -lshape_match -o build/sm_c_demo -lm -lpthread
@@ -90,9 +90,10 @@ static uint8_t* load_bmp_gray(const char* path, int* w, int* h) {
 
 static void print_match(const SmcMatch* m, int idx) {
     printf("  #%d tpl=%d score=%.3f x=%.2f y=%.2f ang=%+.2f scale=%.3f ncc=%.3f "
-           "icp(fit=%.3f rmse=%.2fpx applied=%d)\n",
+           "icp(fit=%.3f rmse=%.2fpx applied=%d) polarity=%+d(agree=%.2f)\n",
            idx, m->template_id, m->score, m->x, m->y, m->angle_deg, m->scale,
-           m->ncc, m->icp_fitness, m->icp_rmse, m->icp_applied);
+           m->ncc, m->icp_fitness, m->icp_rmse, m->icp_applied,
+           m->polarity, m->polarity_agreement);
 }
 
 int main(int argc, char** argv) {
@@ -182,19 +183,48 @@ int main(int argc, char** argv) {
            bx0, by0, bx1, by1, rc, nOut2);
     for (int i = 0; i < nOut2 && i < 8; ++i) print_match(&out[i], i + 1);
 
-    /* ---- 场景 C: 只用带掩膜的模板 + 运行期窄化角度范围 ---- */
-    SmcMatchParams mp3 = mp;
-    mp3.min_score = 0.5;
-    mp3.angle_start = -180.0;
-    mp3.angle_extent = 120.0;      /* 只搜 [-180,-60) */
-    mp3.use_scale = 1;
-    mp3.scale_min = 0.90;
-    mp3.scale_max = 1.00;
-    int ids1[1]; ids1[0] = idMasked;
-    int nOut3 = 0;
-    rc = smc_match(m, simg, sw, sh, sw, NULL, 0, ids1, 1, &mp3, out, 8, &nOut3);
-    printf("\n[C] masked template only, angle [-180,-60) scale [0.9,1.0] -> rc=%d n=%d\n", rc, nOut3);
-    for (int i = 0; i < nOut3 && i < 8; ++i) print_match(&out[i], i + 1);
+    /* ---- 场景 B2: 搜索区域 —— 同一块掩膜改为"只限定结果中心", 不屏蔽梯度。
+     * 中心落在掩膜为 0 处的目标被直接排除, 其余结果的得分与 [A] 完全一致 */
+    {
+        SmcMatchParams mp2r = mp2;
+        mp2r.dysm_as_region = 1;
+        int nOut2r = 0;
+        rc = smc_match(m, simg, sw, sh, sw, dysm, sw, NULL, 0, &mp2r, out, 8, &nOut2r);
+        printf("\n[B2] same mask as search region (dysm_as_region=1) -> rc=%d n=%d\n", rc, nOut2r);
+        for (int i = 0; i < nOut2r && i < 8; ++i) print_match(&out[i], i + 1);
+    }
+
+    /* ---- 场景 C: 极性 —— 场景亮度整体反转 (暗零件变亮零件) ---- */
+    /* 角度/缩放范围属于模板训练参数, 匹配期不再窄化; 这里演示模板参数里的极性:
+     * "相同"极性的模板在反转场景上找不到, "相反"极性的模板能找到且结果 polarity=-1 */
+    {
+        uint8_t* inv = (uint8_t*)malloc((size_t)sw * sh);
+        for (int i = 0; i < sw * sh; ++i) inv[i] = (uint8_t)(255 - simg[i]);
+
+        SmcTplParams tpInv;
+        smc_tpl_params_init(&tpInv);
+        tpInv.polarity = SM_POLARITY_OPPOSITE;
+        strcpy(tpInv.name, "part_opposite");
+        int idOpp = -1;
+        rc = smc_add_template(m, timg, tw, th, tw, NULL, 0, NULL, &tpInv, &idOpp);
+        printf("add_template opposite polarity -> rc=%d id=%d\n", rc, idOpp);
+        if (rc != SM_OK) { fprintf(stderr, "err: %s\n", smc_last_error(m)); return 1; }
+
+        SmcMatchParams mpS;
+        smc_match_params_init(&mpS);
+        mpS.max_matches = 2;
+        int ids[1];
+        int nOut3 = 0;
+        ids[0] = idFull;   /* 极性"相同" */
+        rc = smc_match(m, inv, sw, sh, sw, NULL, 0, ids, 1, &mpS, out, 8, &nOut3);
+        printf("\n[C1] inverted scene, polarity=same -> rc=%d n=%d (expect 0)\n", rc, nOut3);
+        for (int i = 0; i < nOut3 && i < 8; ++i) print_match(&out[i], i + 1);
+        ids[0] = idOpp;    /* 极性"相反" */
+        rc = smc_match(m, inv, sw, sh, sw, NULL, 0, ids, 1, &mpS, out, 8, &nOut3);
+        printf("[C2] inverted scene, polarity=opposite -> rc=%d n=%d\n", rc, nOut3);
+        for (int i = 0; i < nOut3 && i < 8; ++i) print_match(&out[i], i + 1);
+        free(inv);
+    }
 
     /* ---- 场景 D: 独立 ICP 精化 (对场景 A 的首个结果, icp_refined 用法) ---- */
     if (nOut > 0) {

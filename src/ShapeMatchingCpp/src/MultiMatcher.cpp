@@ -123,20 +123,19 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
         searchThr = std::min(searchThr, st);
     }
     PreparedSearch ps;
-    prepareSearch(search, Lmax, maxR0, searchThr, dysm, ps);
+    // dysm 两种语义: 屏蔽区域 (默认) 进梯度场; 搜索区域不屏蔽梯度, 只限制结果位置
+    prepareSearch(search, Lmax, maxR0, searchThr, (dysm && !MP.dysmAsRegion) ? dysm : nullptr, ps);
+    ps.region = (dysm && MP.dysmAsRegion) ? dysm : nullptr;
 
     // 3) 各模板在共享缓冲上匹配
     std::vector<ScoredMatch> all;
     all.reserve(sel.size() * (size_t)std::max(1, MP.maxMatches));
     for (const Entry* e : sel) {
+        // 匹配期只覆盖搜索行为参数; 角度/缩放范围与极性沿用各模板的训练参数
         MatcherParams fp = e->tp;
         fp.minScore = MP.minScore;
         fp.maxMatches = MP.maxMatches;
         if (MP.maxOverlap > 0) fp.maxOverlap = MP.maxOverlap;
-        if (MP.angleExtent > 0) { fp.angleStart = MP.angleStart; fp.angleExtent = MP.angleExtent; }
-        if (!MP.useScale) fp.useScale = false;
-        else if (MP.scaleMin > 0 && MP.scaleMax > MP.scaleMin) { fp.useScale = true; fp.scaleMin = MP.scaleMin; fp.scaleMax = MP.scaleMax; }
-        fp.threads = MP.threads;
         fp.verbose = MP.verbose;
         std::vector<MatchResult> rs = e->sm->findPrepared(ps, &fp);
         for (const MatchResult& m : rs) {
@@ -177,7 +176,11 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
                                ? MP.icpMaxCorrDist
                                : std::min(15.0, std::max(4.0, maxR0 * 0.0625));
         scene.build(spts, mcd);
-        for (ScoredMatch& s : out) refineIcpOnScene(scene, findEntry(s.tplId), s, MP);
+        for (ScoredMatch& s : out) {
+            const Entry* e = findEntry(s.tplId);
+            // 精化被采纳后位姿变了, 极性判定要在新位姿上重算 (用共享的第 0 层梯度场)
+            if (refineIcpOnScene(scene, e, s, MP) && e) e->sm->evalPolarity(ps.fields[0], s.m);
+        }
     }
 
     // 6) 回投 NCC 验证
@@ -258,7 +261,12 @@ bool MultiMatcher::refineIcp(int tplId, const Image8& search, ScoredMatch& s,
                            : std::min(15.0, std::max(4.0, e->diameter * 0.0625));
     IcpScene scene;
     scene.build(spts, mcd);
-    return refineIcpOnScene(scene, e, s, MP);
+    if (!refineIcpOnScene(scene, e, s, MP)) return false;
+    // 精化被采纳: 位姿变了, 极性判定在新位姿上重算 (需要搜索图第 0 层梯度场)
+    GradField gf0;
+    gradientField(toFloat(search), st, gf0, false);
+    e->sm->evalPolarity(gf0, s.m);
+    return true;
 }
 
 }  // namespace sm

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""sm_ui.py 兼容层契约测试 —— 逐个复刻 sm_ui.py 对 Matcher 的全部 6 个调用点,
-用真实数据 (src/ShapeMatchingCpp/data/model.bmp + data/test/) 验证字段/语义:
+"""sm_matcher.Matcher (旧版门面, sbm_* 兼容层) 契约测试 —— 供沿用上游 matcher.Matcher
+调用方式的代码使用。逐个验证该门面的 6 个调用点, 用真实数据
+(src/ShapeMatchingCpp/data/model.bmp + data/test/):
 
   1. train()               -> dict: yaml_path/info_path/features_image(BGR h,w,3)/...
   2. add_template_class()  -> (class_id, params dict)
@@ -10,8 +11,11 @@
   5. estimate_thresholds() -> weak/strong/ok/note/features_image
   6. clear()
 
-另验证: 掩膜语义 (masks 非0=参与)、分数阈值 (80)、极性校验所需字段、
-持久化产物可被 cv2.imdecode 读取、角度方向约定。
+另验证: 掩膜语义 (masks 非0=参与)、分数阈值、持久化产物可被 cv2.imdecode 读取、
+角度方向约定。
+
+注: sm_ui.py 已改用原生门面 ShapeMatcher (smc_*), 其契约测试见 test_sm_native_contract.py
+与 test_sm_ui_contract.py; 本文件只覆盖旧版门面。
 
 运行: 在项目根目录 python python/tests/test_sm_shim_contract.py
 """

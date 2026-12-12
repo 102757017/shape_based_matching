@@ -46,8 +46,11 @@
  *   d. padding: 上游训练时给模板图加 padding 以容纳旋转/缩放变体, 框/重叠
  *      计算含 padding; 本库无需 padding, 框即 ROI 本体 (角度 0、缩放 1 时
  *      两者只差一个常数边距, NMS 行为一致)。
- *   e. pyramid_levels: 上游是"每层位移容差 T"列表 (如 [4,8] = 2 层),
- *      本库映射为金字塔层数 (层数=count), 步长由模型半径自动推导。
+ *   e. pyramid_levels: 上游是"每层位移容差 T"列表 (如 [4,8] = 2 层), 与金字塔层数
+ *      没有对应关系; 本库不据此定层数, 层数与各层步长一律按模型尺寸自动推导。
+ *   h. angle_step / scale_step: 上游是离散模板变体之间的间隔 (习惯值 15° / 0.05~0.1),
+ *      比本内核搜索所需的第 0 层步长粗 1~2 个数量级, 照搬会让偏离网格的位姿丢匹配;
+ *      本库不据此定步长 (自动推导), 落盘 / 回显 / override 仍保留调用方的原值。
  *   f. weak/strong_thresh 梯度幅值尺度: 上游用原始 3x3 Sobel 幅值, 本库
  *      Sobel 有 /4 归一化, 换算系数 4 (thresh_sbm ~= 4 * thresh_sm);
  *      对齐层内已自动换算, 调用方无感。
@@ -200,7 +203,8 @@ SBM_API int   sbm_train(void* handle,
 /* ============================ 加载 ============================ */
 /* path 可为 <base>.yaml / <base>.info.json / <base>.json, 自动推算同目录
  * 另一份, 两份齐备才能加载 (与上游一致)。加载 = 用落盘的模板图按记录参数
- * 重训 (本库建模确定性, 结果与训练时一致)。
+ * 重训 (本库建模确定性, 结果与训练时一致)。角度/缩放步长取 info.json 的
+ * sm_angle_step / sm_scale_step (旧版文件回退读 yaml), 均无记录则按自动步长。
  * override 传 NULL 表示不覆盖; 可覆盖字段与上游相同:
  *   feature_num / pyramid_levels / weak_thresh / strong_thresh。
  * 返回 class_id (库内部缓冲), 失败返回 NULL。 */

@@ -21,16 +21,13 @@
 
 namespace sm {
 
-// 匹配期参数 (0 值 = 沿用模板创建值 / 自动)
+// 匹配期参数 (0 值 = 沿用自动 / 默认)。
+// 位姿搜索范围 (角度/缩放) 与极性属于模板训练参数 (MatcherParams), 由模板唯一决定,
+// 匹配期不再重复指定; 线程数固定取硬件逻辑核数。
 struct MultiMatchParams {
     double minScore = 0;           // 0 = 使用模板自动建议值
     int    maxMatches = 1;
     double maxOverlap = 0.25;      // 中心距 < maxOverlap*直径 且角度差<15° 抑制
-    double angleStart = 0;         // angleExtent > 0 时生效 (运行期角度范围窄化)
-    double angleExtent = 0;
-    bool   useScale = true;
-    double scaleMin = 0, scaleMax = 0;  // >0 时覆盖模板训练范围
-    int    threads = 0;            // 0 = 自动
 
     // ICP 位姿精化 (icp_refined 风格)
     bool   useIcp = false;
@@ -38,6 +35,10 @@ struct MultiMatchParams {
     double icpMaxCorrDist = 0;     // 0 = 自动 (直径/16, clamp [4,15] px;
                                    //     抑制杂乱背景误对应拉偏位姿)
     double icpMinFitness = 0.70;   // fitness 低于此值不接受精化位姿
+
+    // 搜索侧掩膜 (dysm) 的语义: false = 屏蔽区域 (屏蔽区梯度不参与评分, 位姿覆盖屏蔽区越多得分越低);
+    // true = 搜索区域 (不屏蔽梯度, 只保留 ROI 中心落在非 0 区域的结果)
+    bool   dysmAsRegion = false;
 
     // 回投 NCC 验证
     bool   verifyNCC = false;

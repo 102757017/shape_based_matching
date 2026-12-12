@@ -20,6 +20,7 @@
 | 特征点提取 | σ=1 高斯平滑 → Sobel(÷4) → 梯度方向非极大值抑制 → 最小对比度门限 → 最短边缘段过滤 | 最小对比度 MinContrast |
 | 特征描述 | 每个边缘点存储单位梯度方向向量 (dx,dy)，各层点数按 0.35^l 递减；超上限时**幅值降序 + 空间最小间距贪心抽样**（强且覆盖整个零件含外轮廓），Fisher-Yates 确定性打乱 | — |
 | 自动参数 | minContrast=0.4×P90(梯度幅值)、minEdgeLen、层数、角度/缩放步长、区分度分析建议 minScore 全部由模版自动计算（VM“自动计算参数”） | 自动参数 |
+| 极性 | 模板参数 `polarity`：相同（默认）/ 任意 / 相反。相反 = 模型方向取反后按"相同"评分；任意 = 评分时逐点取 \|dot\|（独立评分内核，热循环无分支） | 极性 |
 
 ### 1.2 搜索匹配（对应 VM"运行匹配"）
 
@@ -32,6 +33,8 @@
 | 候选 NMS | 平移 ±1px、角度 ±0.75 步长、缩放 ±0.75 步长内去重（窗口收紧到半个格点：粗层判别力有限，两个得分接近的峰都必须存活），逐层跟踪 ≤40 个候选 | — |
 | 亚像素精化 | 原图层：整数位姿粗定位（600 点子集、±1 步长）→ 抛物线拟合亚像素 x/y/角度/缩放 → 1200 点双线性评分 | 亚像素精度 |
 | 多目标 | 最终按分数排序 + 最大重叠率抑制（中心距 < maxOverlap×模型直径 且 角度差 < 15°） | 最大匹配数、最大重叠率 |
+| 极性判定 | 结果阶段把模板**原始**方向按命中位姿投到第 0 层梯度场逐点比对（与所选极性模式无关）：`polarity`（+1 相同 / −1 相反 / 0 无法判断）与 `polarity_agreement`（一致率） | 极性 |
+| 搜索侧掩膜 | 屏蔽区域：掩膜为 0 处梯度置零，位姿覆盖越多得分越低；搜索区域：不屏蔽梯度，顶层按预测的 ROI 中心粗筛候选、结果阶段按最终 ROI 中心精确判定 | 屏蔽区域 / 搜索区域 |
 
 ### 1.3 两种模式（对应 VM 两个工具）
 
@@ -93,11 +96,7 @@ ShapeMatchingCpp/
 │   ├── ImageIO.cpp
 │   ├── Draw.cpp
 │   └── main.cpp              # 基准测试程序
-├── python/
-│   ├── matcher.py            # icp_refined 旧版 Matcher 接口兼容层 (ctypes -> sbm_*)
-│   ├── ui.py                 # icp_refined 图形界面 (BSD-2-Clause, 原样零修改)
-│   ├── test_shim_contract.py # 兼容层契约测试 (复刻 ui.py 全部调用点)
-│   └── LICENSE.shape_based_matching  # ui.py/matcher.py 上游许可
+├── python/ -> 仓库根目录 python/ (sm_matcher.py / sm_ui.py / tests/, 见 6.4)
 ├── examples/
 │   ├── c_demo/main.c         # C ABI 完整示例 (多模板/掩膜/屏蔽区/ICP/NCC)
 │   └── python_demo.py        # Python ctypes 示例
@@ -141,6 +140,7 @@ g++ -std=c++17 -O3 -Iinclude -Ithird_party -DSM_HAVE_STB -pthread \
 --angle-step 0             L0 角度步长 (0=自动按模型半径)
 --scale-min/max/step       缩放范围与步长 (step 0=自动逐层加倍)
 --no-scale                 关闭缩放搜索 (更快)
+--polarity same|ignore|op  极性: same 相同 (默认) / ignore 任意 / opposite 相反
 --threads 0                线程数 (0=自动)
 --repeats 10               计时重复次数 (取中位数)
 --verbose                  打印各阶段耗时/候选链/旋转原点
@@ -260,8 +260,8 @@ C#/Java FFI 等），接口设计对应 shape_based_matching (icp_refined) 项�
 | icp_refined / line2Dup | 本项目 C ABI |
 |---|---|
 | `Detector::addTemplate(img, class_id, mask)` | `smc_add_template`（多模板登记 + 模板侧掩膜） |
-| `Detector::match(img, score, ids, masks)` | `smc_match`（多模板匹配 + 搜索侧屏蔽区域 dysm） |
-| `shapeInfo_producer`（角度/缩放范围） | `SmcTplParams`（训练范围）+ `SmcMatchParams`（运行期窄化） |
+| `Detector::match(img, score, ids, masks)` | `smc_match`（多模板匹配 + 搜索侧掩膜 dysm：屏蔽区域 / 搜索区域） |
+| `shapeInfo_producer`（角度/缩放范围） | `SmcTplParams`（角度/缩放范围、步长与极性——只在训练参数里指定） |
 | `cuda_icp::ICP2D_Point2Plane_cpu` | `smc_refine_icp`（2D 点到面 ICP 位姿精化） |
 | `RegistrationResult(fitness/rmse)` | `SmcIcpResult` / `SmcMatch.icp_fitness/icp_rmse` |
 | `ICPConvergenceCriteria` | `SmcMatchParams.icp_*`（max_iter/max_corr_dist/min_fitness） |
@@ -273,23 +273,36 @@ C#/Java FFI 等），接口设计对应 shape_based_matching (icp_refined) 项�
   可通过 `ids/n_ids` 只跑模板子集。
 - **模板侧屏蔽区域**：`smc_add_template` 的 `mask`（0=排除）——反光/易变区域不参与
   特征提取与 NCC（掩膜金字塔用 min-pool 降采样，排除区不向粗层泄漏）。
-- **搜索侧屏蔽区域 (dysm)**：`smc_match` 的 `dysm`（0=屏蔽）——屏蔽区梯度置零，
-  位姿覆盖屏蔽区的比例越高得分越低（与 VM "屏蔽区域"语义一致；掩膜金字塔用
-  max-pool 降采样，屏蔽区不向粗层扩张）。
+- **搜索侧掩膜 (dysm)**：`smc_match` 的 `dysm` 有两种语义，由 `SmcMatchParams.dysm_as_region`
+  选择——**屏蔽区域**（默认，0=屏蔽）：屏蔽区梯度置零，位姿覆盖屏蔽区的比例越高得分越低
+  （与 VM "屏蔽区域"语义一致；掩膜金字塔用 max-pool 降采样，屏蔽区不向粗层扩张）；
+  **搜索区域**（非 0=可搜索）：不屏蔽梯度，只保留 ROI 中心落在区域内的结果（目标本体
+  可以跨出区域，界面上的"匹配 ROI"用此语义）。
 - **参数自动计算**：`SmcTplParams` 全部 0/-1 = 由模板图自动推导（VM 风格），
   `smc_get_template_info` 返回自动参数报告（层数/步长/建议 minScore/鲁棒分等）；
   `smc_get_template_range` 返回训练时的角度/缩放范围。
 - **ICP 位姿精化**：`use_icp=1` 时匹配结果经 2D 点到面 ICP 对齐搜索图强边缘
   （fitness/rmse 随结果返回；fitness/精度/增量幅度三重校验不达标则不采纳）；
   也可用 `smc_refine_icp` 精化外部来源的位姿。
-- **运行期窄化**：角度/缩放范围可在匹配时覆盖模板训练范围（更少组合→更快）。
-- **NCC 回投验证**：`verify_ncc=1` 时每条结果附带零件掩膜内 NCC。
+- **极性**：模板参数 `SmcTplParams.polarity`——相同（默认，场景边缘极性须与模板一致）/
+  任意（逐点按 |cos| 评分）/ 相反（只找亮暗与模板相反的目标）。每条结果给出 `polarity`
+  （+1 相同 / −1 相反 / 0 无法判断）与 `polarity_agreement`（一致率）。
+- **NCC 回投验证**：`verify_ncc=1` 时每条结果附带零件掩膜内 NCC（只输出，不剔除结果）。
+- **参数归属**：角度/缩放搜索范围与极性只在 `SmcTplParams` 指定，`SmcMatchParams` 只含搜索
+  行为参数（分数/数量/重叠/ICP/NCC/掩膜语义），不再重复（线程数固定取硬件逻辑核数）。
 
 ### 6.2 用法示例（完整可运行版本见 examples/c_demo/main.c 与 python_demo.py）
 
+当前为 C ABI **v2**（`SM_C_API_VERSION` = 2）。相对 v1 的不兼容变更（详见头文件顶部注释）：
+匹配参数移除了与训练参数重复的角度/缩放范围和 `threads`；模板参数新增 `polarity`，
+`angle_extent` 改为 -1 自动 / 0 不搜索旋转 / >0 自定义范围；结果新增极性字段；
+新增 `smc_get_template_points`（模板特征点，供调用方把命中位姿叠加显示到场景图）。
+
 ```c
 smc_matcher* m = smc_create();
-SmcTplParams tp; smc_tpl_params_init(&tp);   /* 全自动参数 (VM 风格) */
+SmcTplParams tp; smc_tpl_params_init(&tp);   /* 全自动参数 (VM 风格): 全角度 / 缩放 0.9~1.1 / 极性相同 */
+tp.polarity = SM_POLARITY_SAME;              /* 极性: SAME 相同 / IGNORE 任意 / OPPOSITE 相反 */
+/* tp.angle_extent: -1 自动(全角度) / 0 不搜索旋转 / >0 自定义范围 (配合 tp.angle_start) */
 int tpl_id;
 smc_add_template(m, tpl_img, w, h, w,
                  tpl_mask /*可 NULL*/, w, roi /*可 NULL*/, &tp, &tpl_id);
@@ -298,16 +311,17 @@ SmcMatchParams mp; smc_match_params_init(&mp);
 mp.max_matches = 4;
 mp.use_icp = 1;          /* ICP 位姿精化 (icp_refined 风格) */
 mp.verify_ncc = 1;       /* NCC 回投验证 */
+mp.dysm_as_region = 0;   /* dysm 语义: 0 屏蔽区域 / 1 搜索区域 */
 
 SmcMatch out[8]; int n = 0;
 smc_match(m, scene, sw, sh, sw,
-          dysm /*搜索侧屏蔽区域, 可 NULL*/, sw,
+          dysm /*搜索侧掩膜, 可 NULL*/, sw,
           NULL, 0,          /* 全部模板 */
           &mp, out, 8, &n); /* 返回 n 条, 按得分降序 */
 for (int i = 0; i < n; ++i)
-    printf("tpl=%d score=%.3f (%.2f,%.2f) ang=%+.2f scale=%.3f\n",
+    printf("tpl=%d score=%.3f (%.2f,%.2f) ang=%+.2f scale=%.3f polarity=%+d\n",
            out[i].template_id, out[i].score, out[i].x, out[i].y,
-           out[i].angle_deg, out[i].scale);
+           out[i].angle_deg, out[i].scale, out[i].polarity);
 smc_destroy(m);
 ```
 
@@ -343,19 +357,19 @@ Python ctypes 示例输出与 C 示例逐位一致。
 同布局结构体/同签名函数**的子集：原本链接 sbm C ABI 的调用方（C/C++/C# P/Invoke/
 Rust）把头文件换成 `sbm_compat.h`、库换成 `libshape_match.so` 即可编译链接。
 端到端测试见 `tools/test_sbm_compat.c`（49 项检查全过），
-Python 门面见 `python/matcher.py`。
+Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` 门面见 6.4）。
 
 **已对齐项**：
 
 | 维度 | 对齐方式 |
 |---|---|
 | 模板身份 | 字符串 `class_id`（UTF-8 中文可用），同名重训=替换语义 |
-| 模板持久化 | `sbm_train` 落盘 `<base>.yaml + <base>.info.json + <base>.jpg`；`sbm_add_template_class` 传 yaml/info.json/json 任一份、两份齐备即加载（加载=按落盘参数+模板图确定性重训）；训练侧涂抹掩膜一并落盘 `<base>.mask.png` 恢复 |
+| 模板持久化 | `sbm_train` 落盘 `<base>.yaml + <base>.info.json + <base>.jpg`；`sbm_add_template_class` 传 yaml/info.json/json 任一份、两份齐备即加载（加载=按落盘参数+模板图确定性重训）；训练侧涂抹掩膜一并落盘 `<base>.mask.png` 恢复；`angle_step` / `scale_step` 记入 `info.json` 的 `sm_angle_step` / `sm_scale_step` 并在加载时如实恢复 |
 | 屏蔽机制 | `exclusion_zones`（矩形/椭圆）+ `positive_mask`（白名单）+ `negative_mask`（黑名单）组合顺序与上游逐行一致；搜索侧 `masks` **非0=参与**（上游语义，内部自动转本库 dysm） |
 | 匹配管线 | 阈值过滤 → fill_overlap（交/自身面积，轴对齐框）→ max_overlap 过滤 → NMS（贪心、分母=被抑制者面积）/关闭时同目标去重(>0.9) → max_matches 截断 → ICP 精修 → min_fitness 过滤（与上游逐行一致） |
 | 结果字段 | `class_id/template_id/score(0~100)/x,y(模板原点)/refined_x,y(命中框中心)/refined_angle(正=屏幕逆时针，OpenCV 口径，已自动取反换算)/refined_box_points(4角点)/matched_features(场景坐标)/fitness/overlap/grasp_points/angle,scale,refined_scale` |
 | 评分口径 | score = line2Dup LUT 投票语义（同 bin=4、相邻 bin=3、无响应=0，Σvote/(4n)），score_threshold 同为 0~100，阈值行为与上游一致 |
-| 参数换算 | weak/strong_thresh 自动 ÷4 映射到本库 Sobel(÷4) 尺度；`pyramid_levels` 数量→金字塔层数；`feature_num`→L0 模型点上限 |
+| 参数换算 | weak/strong_thresh 自动 ÷4 映射到本库 Sobel(÷4) 尺度（→ 搜索侧 / 模板侧对比度）；`feature_num`→L0 模型点上限；`pyramid_levels` / `angle_step` / `scale_step` 不参与映射（见下方未对齐项），记录与回显保留调用方原值 |
 
 **未对齐项（原因）**：
 
@@ -365,26 +379,47 @@ Python 门面见 `python/matcher.py`。
 | yaml/info.json 内容跨库互换 | 模板特征表示不同（上游量化方向短码 vs 本库连续梯度方向向量），schema 同、数值各自解释；跨库迁移请重新 `sbm_train` |
 | `template_id` 恒为 0 | 上游按 angle_step/scale_step 逐个训练旋转/缩放变体；本库单模板连续搜索，等价于"只有一个 angle=0/scale=1 基础模板"，位姿全在 `refined_angle/refined_scale` 里 |
 | padding | 上游训练时为容纳旋转/缩放变体给模板图加边距；本库无需 padding，框即 ROI 本体（角度 0/缩放 1 时只差一个常数边距，NMS 行为一致） |
-| `pyramid_levels` 语义 | 上游是"每层位移容差 T"列表；本库映射为层数（=列表长度），步长由模型半径自动推导 |
+| `pyramid_levels` 语义 | 上游是"每层位移容差 T"列表，描述量化方向码的离散采样，与本内核"金字塔由粗到细连续搜索"没有对应关系。实测直接映射有害（习惯值 `[4,8]` 把层数压到 2，大零件约 2.5s/次），因此层数交内核按模板尺寸自动推导 |
+| `angle_step` / `scale_step` | 上游是离散模板变体的间隔，比内核按模型半径推导的步长粗 1~2 个数量级，直接当第 0 层步长会丢匹配或产生数个百分点的尺度偏差，因此同样交内核自动推导 |
 | `estimate_thresholds` 内部过程 | 输出口径一致（weak/strong/ok/note/robust_score/self_score/features_image），候选搜索用本库 VM 式自动参数（梯度分位撒点 + 退化自匹配），非上游逐候选全量扫描 |
 | `<base>.jpg` 编码 | 内容为 PNG 灰度流（零依赖实现）；`cv2.imdecode` 按魔数识别、不受扩展名影响（ui.py 极性校验读取该文件正常工作） |
 
-### 6.4 ui.py 兼容层（icp_refined 图形界面直接跑在本项目上）
+### 6.4 Python 门面与界面（仓库根目录 `python/`）
 
-`python/matcher.py` 是上游旧版 `Matcher` 接口的 ctypes 薄门面；`python/ui.py`
-**原样复制**自 icp_refined（BSD-2-Clause），零修改：
+`python/sm_matcher.py` 是同一个 `shape_match.dll` 的两个 ctypes 门面：
+
+| 门面 | C ABI | 用途 |
+|---|---|---|
+| `ShapeMatcher`（原生门面） | `smc_*` | 参数与内核一一对应，不做任何换算；`python/sm_ui.py` 使用 |
+| `Matcher`（旧版接口门面） | `sbm_*` | 沿用上游 `matcher.Matcher` 的调用方式（`train` / `add_template_class` / `match` / `estimate_thresholds` …），契约见 6.3 |
+
+`ShapeMatcher` 的要点：
+
+- **参数归属**与 C ABI 一致：位姿搜索范围（角度 / 缩放范围与步长）、极性、特征提取参数是
+  **训练参数**（`train(..., train_params=...)`，键见 `TRAIN_KEYS`，0 = 自动）；`match()` 只收
+  搜索行为参数（`MATCH_KEYS`：最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC）。传入已移除的
+  匹配参数（`angle_start` / `use_scale` / `threads` …）直接 `TypeError`。
+- **训练即登记**：`train()` 返回时模板已在句柄里，不需要再从文件加载；给了 `save_dir` 则同时
+  落盘 `<类别名>.tpl.json + .tpl.png [+ .tpl.mask.png]`。`load()` = 按清单里的训练参数 + 模板图
+  确定性重训，结果与训练时逐位一致；也能导入旧版门面落盘的 `*.yaml / *.info.json`。
+- `match(image, class_ids_to_match=None, masks=None, shield_mask=None, **match_params)`：
+  `masks` 是**搜索区域**（非 0 = 可搜索，只保留 ROI 中心落在区域内的结果），`shield_mask` 是
+  **屏蔽区域**（0 = 屏蔽，只降分）。每条结果带 `score / x / y / angle / scale / polarity /
+  polarity_agreement / ncc / icp_* / box_points / matched_features`。
+- 首次使用时校验 DLL 的 C ABI 版本（`smc_version` → `shape_match_c <api>.<core>`），与门面
+  不一致直接报错，避免带着错位的结构体继续运行。
+
+`python/sm_ui.py`（PySide6）按内核的参数语义组织界面：「模板训练」页即模板参数（③ 位姿搜索
+范围、④ 特征与极性，数值项勾选「自动」即 0），训练后显示内核实际采用的自动参数；「模板匹配」页
+即匹配参数，结果表含极性与极性一致率；「匹配 ROI」按搜索区域语义生效。
 
 ```bash
-# 1) 构建 .so (见上文), 2) 安装依赖, 3) 运行
-pip install PySide6 numpy opencv-python-headless
-python3 python/ui.py
+python python/sm_ui.py                       # 依赖 PySide6 numpy opencv-python
+# 契约测试（均在仓库根目录运行，产物落在 results/bench/shape_matching_cpp/）
+python python/tests/test_sm_native_contract.py   # 原生门面（含"训练 → 落盘 → 加载"逐位一致的回归）
+python python/tests/test_sm_ui_contract.py       # 界面操作流（离屏，含"原图自匹配"回归）
+python python/tests/test_sm_shim_contract.py     # 旧版接口门面
 ```
-
-ui.py 对引擎的全部访问仅 6 个调用点（train / add_template_class / match /
-estimate_thresholds / get_loaded_class_ids / clear），`python/matcher.py` 逐一
-以同签名实现并返回上游字段集（含极性校验依赖的 `matched_features` 与
-`refined_box_points`）。`python/test_shim_contract.py` 用真实数据复刻全部调用点
-做契约测试（39 项检查，含中文 class_id、掩膜语义、持久化往返、抓取点投影）。
 
 ## 7. 调参建议
 
@@ -394,12 +429,17 @@ estimate_thresholds / get_loaded_class_ids / clear），`python/matcher.py` 逐�
 | 需要更大缩放范围 | `--scale-min 0.8 --scale-max 1.2`（自动步长仍适用） |
 | 速度不够 | `--mode fast`、`--no-scale`、减小 `--num-levels`、`--no-robust-check`（仅建模提速） |
 | 多目标误检 | 提高 `--min-score` 或用回投 NCC（>0.6）过滤 |
-| 零件是亮色背景暗 | 本项目自动 ROI/掩膜假设暗零件；亮零件请手动 `--roi` 并改掩膜极性 |
+| 目标亮暗与模板相反 | 训练时设极性：`--polarity ignore`（两种都找）或 `--polarity opposite`（只找相反的） |
+| 零件是亮色背景暗 | 自动 ROI 假设暗零件；亮零件请手动 `--roi` |
+| 不需要旋转 / 缩放 | 角度范围设 0（只按起始角匹配）或 `--no-scale`，组合数骤减 |
 
 ## 8. 已知限制
 
-- 自动 ROI 与 NCC 掩膜假设"暗零件+亮背景"（本附件场景即如此）；其它极性需手动 ROI
-  （C ABI 可直接传 `roi` + `mask` 指定任意极性/区域）。
+- 自动 ROI 与 NCC 掩膜假设"暗零件+亮背景"（本附件场景即如此）；其它情况请手动 ROI
+  （C ABI 可直接传 `roi` + `mask` 指定任意区域）。目标亮暗相反由模板参数 `polarity` 处理。
+- 边缘点提取的非极大值抑制按 `|atan2(gy,gx)|` 分桶，下半平面的梯度会取到错误的对角邻居，
+  边缘点集因此依赖极性："相同 × 正常场景"与"相反 × 反转场景"的内核位姿逐位一致，但其后的
+  ICP 精化结果不严格镜像（亚像素级差异；改动它会改变全部基准，暂未处理）。
 - 遮挡超过约 50% 或严重反光覆盖中心区域时分数会低于 minScore（与 VM 行为一致）。
 - 近似旋转对称零件（如本附件零件 ≈180° 对称）在低 minScore 下可能出现弱对称峰，
   建议提高 min_score 或用 NCC 过滤。

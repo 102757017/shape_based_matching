@@ -40,6 +40,7 @@ struct Options {
     double angleStep  = 0;
     double scaleMin = 0.90, scaleMax = 1.10, scaleStep = 0.0;  // 0 = 自动遂层加倍
     bool   noScale = false;
+    int    polarity = PolaritySame;   // 极性: 0 相同 / 1 任意 / 2 相反
     double minContrast = 0;     // 0 = 自动 (由模版梯度分布计算)
     int    repeats = 10;
     int    threads = 0;
@@ -65,6 +66,7 @@ static void printUsage() {
         "  --angle-step <deg>      level-0 angle step, 0 = auto\n"
         "  --scale-min/max/step    default 0.90 / 1.10 / 0.05\n"
         "  --no-scale              disable scale search\n"
+        "  --polarity <mode>       same | ignore | op[posite]  (default same)\n"
         "  --min-contrast <f>      0 = auto from template gradient stats (default)\n"
         "  --repeats <n>           timing repeats per image (default 10)\n"
         "  --threads <n>           0 = auto\n"
@@ -96,6 +98,13 @@ static Options parseArgs(int argc, char** argv, bool* ok) {
         else if (a == "--scale-max") o.scaleMax = std::atof(next(i).c_str());
         else if (a == "--scale-step") o.scaleStep = std::atof(next(i).c_str());
         else if (a == "--no-scale") o.noScale = true;
+        else if (a == "--polarity") {
+            const std::string v = next(i);
+            if (v == "same") o.polarity = PolaritySame;
+            else if (v == "ignore") o.polarity = PolarityIgnore;
+            else if (v == "op" || v == "opposite") o.polarity = PolarityOpposite;
+            else o.polarity = std::atoi(v.c_str());
+        }
         else if (a == "--min-contrast") o.minContrast = std::atof(next(i).c_str());
         else if (a == "--repeats") o.repeats = std::max(1, std::atoi(next(i).c_str()));
         else if (a == "--threads") o.threads = std::atoi(next(i).c_str());
@@ -133,6 +142,7 @@ static MatcherParams baseParams(const Options& o, bool precise) {
     p.angleStepDeg = o.angleStep;
     p.useScale = !o.noScale;
     p.scaleMin = o.scaleMin; p.scaleMax = o.scaleMax; p.scaleStep = o.scaleStep;
+    p.polarity = o.polarity;
     p.minScore = o.minScore;
     p.maxMatches = o.maxMatches;
     p.maxOverlap = o.maxOverlap;
@@ -245,8 +255,9 @@ static void runBenchmark(const Options& o, const Image8& templ, const std::vecto
     {
         std::vector<MatchResult> self = matcher.find(templ, &p);
         if (!self.empty())
-            std::printf("  self-check: score=%.3f pos=(%.1f,%.1f) ang=%.2f scale=%.3f  [expect ~1.0/0/1]\n",
-                        self[0].score, self[0].x, self[0].y, self[0].angleDeg, self[0].scale);
+            std::printf("  self-check: score=%.3f pos=(%.1f,%.1f) ang=%.2f scale=%.3f polarity=%+d(agree=%.2f)  [expect ~1.0/0/1]\n",
+                        self[0].score, self[0].x, self[0].y, self[0].angleDeg, self[0].scale,
+                        self[0].polarity, self[0].polarityAgreement);
         else
             std::printf("  self-check: NOT FOUND (unexpected)\n");
     }
@@ -287,7 +298,8 @@ static void runBenchmark(const Options& o, const Image8& templ, const std::vecto
                 std::printf("  %-28s %-6zu %-7.3f %-9.2f %-9.2f %-8.2f %-6.3f %-7.3f %.1f\n",
                             name.c_str(), k + 1, m.score, m.x, m.y, m.angleDeg, m.scale, m.ncc, med);
                 if (o.verbose)
-                    std::printf("      origin=(%.2f,%.2f)\n", m.ox, m.oy);
+                    std::printf("      origin=(%.2f,%.2f) polarity=%+d(agree=%.2f)\n", m.ox, m.oy,
+                                m.polarity, m.polarityAgreement);
                 BenchRow row; row.image = name; row.mode = modeName; row.matchIdx = (int)k + 1;
                 row.score = m.score; row.x = m.x; row.y = m.y; row.ang = m.angleDeg;
                 row.scl = m.scale; row.ncc = m.ncc; row.tms = med; row.found = true;
@@ -506,11 +518,11 @@ int main(int argc, char** argv) {
     std::printf(" template : %s (%dx%d)\n", o.templatePath.c_str(), templ.w, templ.h);
     std::printf(" test imgs: %d file(s) | repeats=%d | stb(JPG/PNG)=%s\n",
                 (int)tests.size(), o.repeats, hasStbSupport() ? "yes" : "no");
-    std::printf(" params   : minScore=%s maxMatches=%d maxOverlap=%.2f scale=[%.2f,%.2f]/%s (%s)\n",
+    std::printf(" params   : minScore=%s maxMatches=%d maxOverlap=%.2f scale=[%.2f,%.2f]/%s (%s) polarity=%d\n",
                 o.minScore > 0 ? fmt("%.2f", o.minScore).c_str() : "auto",
                 o.maxMatches, o.maxOverlap, o.scaleMin, o.scaleMax,
                 o.scaleStep > 0 ? fmt("%.4f", o.scaleStep).c_str() : "auto",
-                o.noScale ? "off" : "on");
+                o.noScale ? "off" : "on", o.polarity);
 
     std::vector<BenchRow> csvRows;
     bool doPrecise = (o.mode == "both" || o.mode == "precise");
@@ -525,7 +537,7 @@ int main(int argc, char** argv) {
     if (doFast)    runBenchmark(o, templ, allTests, false, csvRows);
     if (o.compose && !tests.empty()) runComposeTest(o, templ, csvRows);
 
-    // 位姿得分诊断: --probe x,y,ang,scale [--mode fast|precise]
+    // 位姿诊断: 指定位姿逐层完整得分 (极性口径与 find 一致)
     if (!o.probe.empty() && !o.singleTest.empty()) {
         double px, py, pa, ps;
         if (std::sscanf(o.probe.c_str(), "%lf,%lf,%lf,%lf", &px, &py, &pa, &ps) == 4) {

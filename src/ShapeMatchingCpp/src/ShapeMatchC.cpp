@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-#define SM_CORE_VERSION "1.2"
+#define SM_CORE_VERSION "1.3"
 
 using namespace sm;
 
@@ -30,6 +30,7 @@ static void smc_set_err(const smc_matcher* m, const std::string& msg) {
 void smc_tpl_params_init(SmcTplParams* p) {
     if (!p) return;
     std::memset(p, 0, sizeof(*p));
+    p->angle_extent = -1;      // 自动 (全角度); 0 = 不搜索旋转
     p->use_scale = -1;
     p->precise = -1;
     p->robust_check = -1;
@@ -38,7 +39,6 @@ void smc_tpl_params_init(SmcTplParams* p) {
 void smc_match_params_init(SmcMatchParams* p) {
     if (!p) return;
     std::memset(p, 0, sizeof(*p));
-    p->use_scale = -1;
 }
 
 // ---------------- 参数映射 ----------------
@@ -46,9 +46,13 @@ static MatcherParams smcTplToParams(const SmcTplParams* p) {
     MatcherParams mp;
     if (!p) return mp;
     mp.numLevels = p->num_levels;
-    if (p->angle_start != 0.0 || p->angle_extent > 0.0) {
+    // 角度范围: <0 = 自动 (全角度, 起始角无关, 统一记 -180); 0 = 不搜索旋转; >0 = 自定义区间
+    if (p->angle_extent < 0.0) {
+        mp.angleStart = (p->angle_start != 0.0) ? p->angle_start : -180.0;
+        mp.angleExtent = 360.0;
+    } else {
         mp.angleStart = p->angle_start;
-        mp.angleExtent = p->angle_extent > 0.0 ? p->angle_extent : 360.0;
+        mp.angleExtent = p->angle_extent;
     }
     mp.angleStepDeg = p->angle_step_deg;
     mp.useScale = (p->use_scale < 0) ? true : (p->use_scale != 0);
@@ -56,6 +60,7 @@ static MatcherParams smcTplToParams(const SmcTplParams* p) {
     if (p->scale_max > 0) mp.scaleMax = p->scale_max;
     if (mp.scaleMax <= mp.scaleMin) mp.scaleMax = mp.scaleMin + 1e-6;
     mp.scaleStep = p->scale_step;
+    mp.polarity = p->polarity;
     mp.minContrast = p->min_contrast;
     mp.searchMinContrast = p->search_min_contrast;
     mp.minEdgeLen = p->min_edge_len;   // <=0 = 自动
@@ -73,17 +78,12 @@ static MultiMatchParams smcMatchToParams(const SmcMatchParams* p) {
     mp.minScore = p->min_score;
     mp.maxMatches = p->max_matches > 0 ? p->max_matches : 1;
     mp.maxOverlap = p->max_overlap > 0 ? p->max_overlap : 0.25;
-    mp.angleStart = p->angle_start;
-    mp.angleExtent = p->angle_extent;
-    mp.useScale = (p->use_scale < 0) ? true : (p->use_scale != 0);
-    mp.scaleMin = p->scale_min;
-    mp.scaleMax = p->scale_max;
-    mp.threads = p->threads;
     mp.useIcp = p->use_icp != 0;
     mp.icpMaxIter = p->icp_max_iter > 0 ? p->icp_max_iter : 20;
     mp.icpMaxCorrDist = p->icp_max_corr_dist;
-    mp.icpMinFitness = p->icp_min_fitness > 0 ? p->icp_min_fitness : 0.55;
+    mp.icpMinFitness = p->icp_min_fitness;   // 0 = 内核默认 (0.70)
     mp.verifyNCC = p->verify_ncc != 0;
+    mp.dysmAsRegion = p->dysm_as_region != 0;
     return mp;
 }
 
@@ -110,6 +110,8 @@ static void smcFillMatch(const ScoredMatch& s, SmcMatch* out) {
     out->icp_fitness = s.icpFitness;
     out->icp_rmse = s.icpRmse;
     out->icp_applied = s.icpApplied ? 1 : 0;
+    out->polarity = s.m.polarity;
+    out->polarity_agreement = s.m.polarityAgreement;
 }
 
 // ---------------- 生命周期 ----------------
@@ -133,6 +135,11 @@ int smc_add_template(smc_matcher* m,
     if (!st || !img || w < 24 || h < 24) {
         smc_set_err(m, "invalid argument (null image or too small)");
         return SM_ERR_INVALID;
+    }
+    if (p && p->polarity != PolaritySame && p->polarity != PolarityIgnore &&
+        p->polarity != PolarityOpposite) {
+        smc_set_err(m, "unsupported polarity (expect 0=same, 1=ignore, 2=opposite)");
+        return SM_ERR_UNSUPPORTED;
     }
     Image8 timg = smcWrapImage(img, w, h, img_stride);
     Image8 tmask;
@@ -203,6 +210,9 @@ int smc_get_template_info(const smc_matcher* m, int template_id, SmcTplInfo* out
     out->min_edge_len = rep.minEdgeLen;
     out->suggest_min_score = rep.suggestMinScore;
     out->robust_score = rep.robustScore;
+    out->polarity = rep.polarity;
+    out->origin_x = st->mm.get(template_id)->rotationOriginX();
+    out->origin_y = st->mm.get(template_id)->rotationOriginY();
     std::strncpy(out->name, name.c_str(), sizeof(out->name) - 1);
     return SM_OK;
 }
@@ -219,6 +229,23 @@ int smc_get_template_range(const smc_matcher* m, int template_id,
     if (out_angle) { out_angle[0] = a0; out_angle[1] = aext; }
     if (out_scale) { out_scale[0] = smin; out_scale[1] = smax; }
     return SM_OK;
+}
+
+int smc_get_template_points(const smc_matcher* m, int template_id,
+                            double* out_xy, int max_points) {
+    const SmcState* st = reinterpret_cast<const SmcState*>(m);
+    if (!st) return SM_ERR_INVALID;
+    const ShapeMatcher* sm = st->mm.get(template_id);
+    if (!sm) return SM_ERR_NOT_FOUND;
+    const std::vector<std::pair<float, float>> pts = sm->levelPoints(0);
+    if (out_xy && max_points > 0) {
+        const int n = std::min((int)pts.size(), max_points);
+        for (int i = 0; i < n; ++i) {
+            out_xy[i * 2 + 0] = pts[i].first;
+            out_xy[i * 2 + 1] = pts[i].second;
+        }
+    }
+    return (int)pts.size();
 }
 
 // ---------------- 匹配 ----------------
