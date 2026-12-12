@@ -1,0 +1,41 @@
+{
+  "format": "shape_match_cpp.template",
+  "api_version": 3,
+  "class_id": "template_model",
+  "image": "template_model.tpl.png",
+  "mask": null,
+  "roi": [
+    430,
+    612,
+    321,
+    220
+  ],
+  "train_params": {
+    "num_levels": 0,
+    "angle_start": 0.0,
+    "angle_extent": -1.0,
+    "angle_step": 0.0,
+    "use_scale": true,
+    "scale_min": 0.9,
+    "scale_max": 1.1,
+    "scale_step": 0.0,
+    "polarity": 1,
+    "min_contrast": 0.0,
+    "min_edge_len": 0,
+    "max_points": 0,
+    "precise": false,
+    "robust_check": true
+  },
+  "auto": {
+    "levels": 5,
+    "angle_step0": 0.5830062081408213,
+    "angle_step_top": 9.32809933025314,
+    "scale_step0": 0.008290008147418931,
+    "min_contrast": 5.0,
+    "min_edge_len": 8,
+    "points_l0": 636,
+    "suggest_min_score": 0.46490686508337764,
+    "robust_score": 0.8440919518470764,
+    "search_min_contrast": 1.5
+  }
+}
