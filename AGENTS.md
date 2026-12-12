@@ -36,7 +36,7 @@
 
 `src/ShapeMatchingCpp/` 是整套并入的第二套形状匹配实现，开关 `USE_SHAPE_MATCHING_CPP` 默认 ON，产物 `shape_match.dll` 与 C# 消费端使用的 DLL 并存。**触发：涉及该模块的构建、bench（`scripts/bench_shape_matching_cpp.bat`）、Python 门面（`python/sm_matcher.py` / `sm_ui.py`）或 `sbm_*` 符号冲突时查阅** `docs/adr/0001-vendor-shape-matching-cpp.md` 与 `GLOSSARY.md`。
 
-该模块的参数归属有硬性约定：**位姿搜索范围（角度 / 缩放范围与步长）与极性只在模板训练参数里指定，匹配参数只描述搜索行为**；`smc_*` 是 C ABI v2，`sbm_*` 的结构体布局不得改动（C# 消费端契约）。**触发：改动该模块的内核参数、极性、搜索区域 / 屏蔽区域、`smc_*` / `sbm_*` C ABI 或两套 Python 门面时查阅** `docs/adr/0002-shape-matching-cpp-template-params-polarity.md`；改动后跑三个契约测试 `python/tests/test_sm_native_contract.py`、`test_sm_ui_contract.py`、`test_sm_shim_contract.py`（在仓库根目录运行）与 `src/ShapeMatchingCpp/tools/test_sbm_compat.c`。
+该模块的参数归属有硬性约定：**位姿搜索范围（角度 / 缩放范围与步长）与极性只在模板训练参数里指定，匹配参数只描述搜索行为（含搜索侧最小对比度）**；`smc_*` 是 C ABI v3，`sbm_*` 的结构体布局不得改动（C# 消费端契约）。**触发：改动该模块的内核参数、极性、搜索区域 / 屏蔽区域、`smc_*` / `sbm_*` C ABI 或两套 Python 门面时查阅** `docs/adr/0002-shape-matching-cpp-template-params-polarity.md` 与 `docs/adr/0003-auto-param-inference-and-region-aware.md`（搜索阈值归属、自动推导与区域对齐、推导值回填）；改动后跑三个契约测试 `python/tests/test_sm_native_contract.py`、`test_sm_ui_contract.py`、`test_sm_shim_contract.py`（在仓库根目录运行）与 `src/ShapeMatchingCpp/tools/test_sbm_compat.c`。
 
 ## 报告与文档指针
 

@@ -13,6 +13,12 @@
 #include <cstring>
 #include <thread>
 
+#if defined(_MSC_VER)
+// MSVC /fp:fast 默认开启浮点收缩; 关闭以匹配 GCC 内核的 -ffp-contract=off,
+// 保证 AVX2 mul+add 内核与无 FMA 基线路径逐位一致。显式 _mm256_fmadd_* 不受影响。
+#pragma fp_contract(off)
+#endif
+
 namespace sm {
 
 // ---------------- AVX2 内核前置声明 (定义在下方 IP_X86 区块) ----------------
@@ -21,13 +27,13 @@ static bool ipHasAVX2();
 SM_TARGET_AVX2
 static void gauss5H(const float* __restrict row, float* __restrict trow, int w, const float* k5);
 // 水平 5-tap 逐位一致版前置声明 (gaussBlur 用; gauss5H 保留 fmadd 版供金字塔用)
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void gauss5HExact(const float* __restrict row, float* __restrict trow, int w, const float* k5);
 // 垂直 5-tap: rows5[0..4] = clamp(y-2..y+2) 的行指针, 跨 x 向量化 (每 8 列一批)
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void gauss5V(const float* const* __restrict rows5, float* __restrict drow, int w, const float* k5);
 // 原始 Sobel/4 (不归一化): 运算顺序与标量版左结合顺序逐位一致
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void sobel3x3RowAVX2(const float* __restrict r0, const float* __restrict r1,
                             const float* __restrict r2, float* __restrict dxr,
                             float* __restrict dyr, int w);
@@ -243,7 +249,7 @@ static void gauss5H(const float* __restrict row, float* __restrict trow, int w, 
 // 水平 5-tap (gaussBlur 专用, 逐位一致版): 与 gauss5H 相同的钳制/分块策略,
 // 但主体用 mul+add (不用 fmadd) —— 标量路径在基线 ISA (无 FMA) 下是 mul+add
 // 序列, 这样两条路径逐位一致 (gauss5H 的 fmadd 会在末位差 ~1ulp)。
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void gauss5HExact(const float* __restrict row, float* __restrict trow, int w, const float* k5) {
     const __m256 k0 = _mm256_set1_ps(k5[0]), k1 = _mm256_set1_ps(k5[1]), k2 = _mm256_set1_ps(k5[2]);
     const __m256 k3 = _mm256_set1_ps(k5[3]), k4 = _mm256_set1_ps(k5[4]);
@@ -272,7 +278,7 @@ static void gauss5HExact(const float* __restrict row, float* __restrict trow, in
 // 垂直 5-tap 二项式 (跨 x 向量化): rows5 = clamp(y-2..y+2) 五行的行指针。
 // 每输出像素按 i 升序累加 k[i]*rows[i][x], 与标量版运算顺序一致 (默认编译下逐位一致);
 // 行钳制只改变取哪一行, 不破坏按 x 的 8 列批量加载。
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void gauss5V(const float* const* __restrict rows5, float* __restrict drow, int w, const float* k5) {
     const __m256 k0 = _mm256_set1_ps(k5[0]), k1 = _mm256_set1_ps(k5[1]), k2 = _mm256_set1_ps(k5[2]);
     const __m256 k3 = _mm256_set1_ps(k5[3]), k4 = _mm256_set1_ps(k5[4]);
@@ -296,7 +302,7 @@ static void gauss5V(const float* const* __restrict rows5, float* __restrict drow
 }
 // 原始 Sobel/4 (不归一化): 表达式的左结合运算顺序与标量版逐位一致
 // (mul/add 显式展开, 不用 fma —— 基线编译无 FMA, 标量版是 mul+add 序列)。
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void sobel3x3RowAVX2(const float* __restrict r0, const float* __restrict r1,
                             const float* __restrict r2, float* __restrict dxr,
                             float* __restrict dyr, int w) {
@@ -333,7 +339,7 @@ static void sobel3x3RowAVX2(const float* __restrict r0, const float* __restrict 
     if (w >= 2) scalarPx(w - 1);  // 右边界列 (x+1 clamp)
 }
 // 向量化的 mag = sqrt(gx^2 + gy^2) 全图计算 (IEEE sqrt 逐位一致)
-SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void sqrMagAVX2(const float* __restrict gxp, const float* __restrict gyp,
                        float* __restrict mp, size_t n) {
     size_t i = 0;

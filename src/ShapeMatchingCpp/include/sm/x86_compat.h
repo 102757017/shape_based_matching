@@ -12,6 +12,16 @@
 // ============================================================================
 #pragma once
 
+// 浮点收缩控制: GCC/Clang 默认 fp-contract=fast, 会把显式 mul+add intrinsics
+// 融合成 FMA, 与无 FMA 的基线路径末位差 1ulp; 需要逐位一致的内核用它关闭收缩。
+// MSVC 在 /fp:fast 下也会收缩, 但改用源码级 #pragma fp_contract(off) 统一关闭
+// (见 ImgProc.cpp 顶部), 故该宏在 MSVC 上为空。
+#if defined(_MSC_VER)
+#  define SM_NO_FP_CONTRACT
+#else
+#  define SM_NO_FP_CONTRACT __attribute__((optimize("-ffp-contract=off")))
+#endif
+
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #  ifndef SM_X86
 #    define SM_X86 1
