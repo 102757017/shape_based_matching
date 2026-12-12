@@ -397,19 +397,28 @@ EdgePointSet cannyPoints(const Image32f& img, float minContrast, int minSegLen) 
     for (size_t i = 0; i < mag.data.size(); ++i)
         mag.data[i] = std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]);
 
-    // 非极大值抑制: 沿梯度方向比较相邻两像素
+    // 非极大值抑制: 沿真实梯度方向取两个亚像素邻居, 双线性插值幅值后比较
+    // 旧实现按 |atan2(gy,gx)| 把方向量化为 4 档 (每 45° 一档) 再比较固定邻居, 缺陷:
+    //   - 水平/竖直档比较相邻行/列 (相距 1px): 幸存点逐行平移不足半像素,
+    //     倾斜边缘被保留成锯齿粗线;
+    //   - 对角档比较对角邻居, 相邻两条对角线仅隔 0.707px: 边缘方向偏离对角线
+    //     θ 时, 幸存点沿边缘每 0.707/sinθ px 才出现一个, 连不成 8 连通段,
+    //     随后被最短边缘段过滤整条删除 (如倾角 27° 的斜边全部消失);
+    //   - 负 gy (下半平面) 经 fabs 折叠落入镜像档位, 取到错误的对角邻居。
+    // 现按单位梯度向量 (gx,gy)/|g| 取 ±d 两个采样点插值比较: 任意方向的边缘
+    // 都得到单像素宽、逐像素 8 连通的幸存线; 180° 方向等价由 ±d 对称保证,
+    // 不再需要 atan2 与方向分桶。
     Image8 nms(w, h, 0);
     for (int y = 1; y < h - 1; ++y) {
         for (int x = 1; x < w - 1; ++x) {
             float m = mag.at(x, y);
-            if (m < minContrast) continue;
-            float a = std::fabs(std::atan2(gy.at(x, y), gx.at(x, y)));  // [0, pi]
-            int dx1 = 0, dy1 = 0, dx2 = 0, dy2 = 0;
-            if (a < M_PI / 8.f || a >= 7.f * M_PI / 8.f) { dx1 = 1; dx2 = -1; }             // 梯度~水平
-            else if (a < 3.f * M_PI / 8.f) { dx1 = 1; dy1 = 1; dx2 = -1; dy2 = -1; }        // ~45°
-            else if (a < 5.f * M_PI / 8.f) { dy1 = 1; dy2 = -1; }                           // ~竖直
-            else { dx1 = 1; dy1 = -1; dx2 = -1; dy2 = 1; }                                  // ~135°
-            if (m >= mag.at(x + dx1, y + dy1) && m >= mag.at(x + dx2, y + dy2))
+            if (m < minContrast || m <= 1e-6f) continue;  // m<=0 无方向 (minContrast<=0 的退化输入)
+            const float inv = 1.f / m;
+            const float fx = gx.at(x, y) * inv, fy = gy.at(x, y) * inv;  // 单位梯度方向 (x=列, y=行)
+            // 循环排除 1px 边框, 采样点必然落在 [0,w-1]x[0,h-1] 内, bilinear 可直接使用
+            const float m1 = bilinear(mag.data, w, h, x + fx, y + fy);
+            const float m2 = bilinear(mag.data, w, h, x - fx, y - fy);
+            if (m >= m1 && m >= m2)
                 nms.at(x, y) = 255;
         }
     }
