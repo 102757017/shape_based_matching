@@ -15,6 +15,24 @@
 
 namespace sm {
 
+// ---------------- AVX2 内核前置声明 (定义在下方 IP_X86 区块) ----------------
+#if defined(IP_X86)
+static bool ipHasAVX2();
+SM_TARGET_AVX2
+static void gauss5H(const float* __restrict row, float* __restrict trow, int w, const float* k5);
+// 水平 5-tap 逐位一致版前置声明 (gaussBlur 用; gauss5H 保留 fmadd 版供金字塔用)
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void gauss5HExact(const float* __restrict row, float* __restrict trow, int w, const float* k5);
+// 垂直 5-tap: rows5[0..4] = clamp(y-2..y+2) 的行指针, 跨 x 向量化 (每 8 列一批)
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void gauss5V(const float* const* __restrict rows5, float* __restrict drow, int w, const float* k5);
+// 原始 Sobel/4 (不归一化): 运算顺序与标量版左结合顺序逐位一致
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void sobel3x3RowAVX2(const float* __restrict r0, const float* __restrict r1,
+                            const float* __restrict r2, float* __restrict dxr,
+                            float* __restrict dyr, int w);
+#endif
+
 // ---------------- 基本转换 ----------------
 Image32f toFloat(const Image8& im) {
     Image32f out(im.w, im.h);
@@ -61,11 +79,23 @@ void gaussBlur(const Image32f& src, Image32f& dst, float sigma) {
 
     dst.w = w; dst.h = h;
     dst.data.assign((size_t)w * h, 0.f);
+#if defined(IP_X86)
+    // σ=1 (5-tap) 是搜索/建模路径的每次调用热点: 水平用逐位一致版 gauss5HExact,
+    // 垂直用跨 x 向量化的 gauss5V (行钳制不破坏向量化, 只影响取哪一行)。
+    // 运算顺序与标量版一致 (i 升序 mul+add), 逐位一致; SM_NO_AVX2 可强制回退标量。
+    static const bool kAVX2Env = std::getenv("SM_NO_AVX2") == nullptr;
+    const bool useAVX2 = (r == 2) && kAVX2Env && ipHasAVX2();
+#else
+    const bool useAVX2 = false;
+#endif
     // 水平方向
     Image32f tmp(w, h);
     for (int y = 0; y < h; ++y) {
         const float* row = &src.data[(size_t)y * w];
         float* trow = &tmp.data[(size_t)y * w];
+#if defined(IP_X86)
+        if (useAVX2) { gauss5HExact(row, trow, w, k.data()); continue; }
+#endif
         for (int x = 0; x < w; ++x) {
             float acc = 0.f;
             for (int i = -r; i <= r; ++i) {
@@ -78,6 +108,19 @@ void gaussBlur(const Image32f& src, Image32f& dst, float sigma) {
     // 垂直方向
     for (int y = 0; y < h; ++y) {
         float* drow = &dst.data[(size_t)y * w];
+#if defined(IP_X86)
+        if (useAVX2) {
+            const float* rows5[5] = {
+                &tmp.data[(size_t)std::max(0, y - 2) * w],
+                &tmp.data[(size_t)std::max(0, y - 1) * w],
+                &tmp.data[(size_t)y * w],
+                &tmp.data[(size_t)std::min(h - 1, y + 1) * w],
+                &tmp.data[(size_t)std::min(h - 1, y + 2) * w],
+            };
+            gauss5V(rows5, drow, w, k.data());
+            continue;
+        }
+#endif
         for (int x = 0; x < w; ++x) {
             float acc = 0.f;
             for (int i = -r; i <= r; ++i) {
@@ -134,6 +177,11 @@ void sobel3x3(const Image32f& img, Image32f& dx, Image32f& dy) {
     const int w = img.w, h = img.h;
     dx = Image32f(w, h);
     dy = Image32f(w, h);
+#if defined(IP_X86)
+    static const bool useAVX2 = std::getenv("SM_NO_AVX2") == nullptr && ipHasAVX2();
+#else
+    const bool useAVX2 = false;
+#endif
     for (int y = 0; y < h; ++y) {
         const int y0 = std::max(0, y - 1), y1 = std::min(h - 1, y + 1);
         const float* r0 = &img.data[(size_t)y0 * w];
@@ -141,6 +189,9 @@ void sobel3x3(const Image32f& img, Image32f& dx, Image32f& dy) {
         const float* r2 = &img.data[(size_t)y1 * w];
         float* dxr = &dx.data[(size_t)y * w];
         float* dyr = &dy.data[(size_t)y * w];
+#if defined(IP_X86)
+        if (useAVX2) { sobel3x3RowAVX2(r0, r1, r2, dxr, dyr, w); continue; }
+#endif
         for (int x = 0; x < w; ++x) {
             const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
             // Sobel X: [-1 0 1; -2 0 2; -1 0 1] / 4  ->  dI/dx (像素级)
@@ -188,6 +239,111 @@ static void gauss5H(const float* __restrict row, float* __restrict trow, int w, 
         for (int i = -2; i <= 2; ++i) { int xx = std::min(w - 1, std::max(0, x + i)); acc += k5[i + 2] * row[xx]; }
         trow[x] = acc;
     }
+}
+// 水平 5-tap (gaussBlur 专用, 逐位一致版): 与 gauss5H 相同的钳制/分块策略,
+// 但主体用 mul+add (不用 fmadd) —— 标量路径在基线 ISA (无 FMA) 下是 mul+add
+// 序列, 这样两条路径逐位一致 (gauss5H 的 fmadd 会在末位差 ~1ulp)。
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void gauss5HExact(const float* __restrict row, float* __restrict trow, int w, const float* k5) {
+    const __m256 k0 = _mm256_set1_ps(k5[0]), k1 = _mm256_set1_ps(k5[1]), k2 = _mm256_set1_ps(k5[2]);
+    const __m256 k3 = _mm256_set1_ps(k5[3]), k4 = _mm256_set1_ps(k5[4]);
+    for (int x = 0; x < 2 && x < w; ++x) {
+        float acc = 0.f;
+        for (int i = -2; i <= 2; ++i) { int xx = std::min(w - 1, std::max(0, x + i)); acc += k5[i + 2] * row[xx]; }
+        trow[x] = acc;
+    }
+    int x = 2;
+    for (; x + 8 <= w - 2; x += 8) {
+        __m256 acc = _mm256_mul_ps(k0, _mm256_loadu_ps(row + x - 2));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k1, _mm256_loadu_ps(row + x - 1)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k2, _mm256_loadu_ps(row + x)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k3, _mm256_loadu_ps(row + x + 1)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k4, _mm256_loadu_ps(row + x + 2)));
+        _mm256_storeu_ps(trow + x, acc);
+    }
+    for (; x < w - 2; ++x)
+        trow[x] = k5[0] * row[x - 2] + k5[1] * row[x - 1] + k5[2] * row[x] + k5[3] * row[x + 1] + k5[4] * row[x + 2];
+    for (; x < w; ++x) {
+        float acc = 0.f;
+        for (int i = -2; i <= 2; ++i) { int xx = std::min(w - 1, std::max(0, x + i)); acc += k5[i + 2] * row[xx]; }
+        trow[x] = acc;
+    }
+}
+// 垂直 5-tap 二项式 (跨 x 向量化): rows5 = clamp(y-2..y+2) 五行的行指针。
+// 每输出像素按 i 升序累加 k[i]*rows[i][x], 与标量版运算顺序一致 (默认编译下逐位一致);
+// 行钳制只改变取哪一行, 不破坏按 x 的 8 列批量加载。
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void gauss5V(const float* const* __restrict rows5, float* __restrict drow, int w, const float* k5) {
+    const __m256 k0 = _mm256_set1_ps(k5[0]), k1 = _mm256_set1_ps(k5[1]), k2 = _mm256_set1_ps(k5[2]);
+    const __m256 k3 = _mm256_set1_ps(k5[3]), k4 = _mm256_set1_ps(k5[4]);
+    int x = 0;
+    for (; x + 8 <= w; x += 8) {
+        __m256 acc = _mm256_mul_ps(k0, _mm256_loadu_ps(rows5[0] + x));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k1, _mm256_loadu_ps(rows5[1] + x)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k2, _mm256_loadu_ps(rows5[2] + x)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k3, _mm256_loadu_ps(rows5[3] + x)));
+        acc = _mm256_add_ps(acc, _mm256_mul_ps(k4, _mm256_loadu_ps(rows5[4] + x)));
+        _mm256_storeu_ps(drow + x, acc);
+    }
+    for (; x < w; ++x) {
+        float acc = k5[0] * rows5[0][x];
+        acc += k5[1] * rows5[1][x];
+        acc += k5[2] * rows5[2][x];
+        acc += k5[3] * rows5[3][x];
+        acc += k5[4] * rows5[4][x];
+        drow[x] = acc;
+    }
+}
+// 原始 Sobel/4 (不归一化): 表达式的左结合运算顺序与标量版逐位一致
+// (mul/add 显式展开, 不用 fma —— 基线编译无 FMA, 标量版是 mul+add 序列)。
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void sobel3x3RowAVX2(const float* __restrict r0, const float* __restrict r1,
+                            const float* __restrict r2, float* __restrict dxr,
+                            float* __restrict dyr, int w) {
+    const __m256 q = _mm256_set1_ps(0.25f), two = _mm256_set1_ps(2.f);
+    auto scalarPx = [&](int x) {
+        const int x0 = std::max(0, x - 1), x1 = std::min(w - 1, x + 1);
+        float gx = (r0[x1] + 2.f * r1[x1] + r2[x1] - r0[x0] - 2.f * r1[x0] - r2[x0]) * 0.25f;
+        float gy = (r2[x0] + 2.f * r2[x] + r2[x1] - r0[x0] - 2.f * r0[x] - r0[x1]) * 0.25f;
+        dxr[x] = gx;
+        dyr[x] = gy;
+    };
+    scalarPx(0);  // 左边界列 (x-1 clamp)
+    int x = 1;
+    for (; x + 8 <= w - 1; x += 8) {  // 块内最大列 x+8 <= w-1-1, 加载 x-1..x+8 全部合法
+        const __m256 r0m = _mm256_loadu_ps(r0 + x - 1), r1m = _mm256_loadu_ps(r1 + x - 1), r2m = _mm256_loadu_ps(r2 + x - 1);
+        const __m256 r0p = _mm256_loadu_ps(r0 + x + 1), r1p = _mm256_loadu_ps(r1 + x + 1), r2p = _mm256_loadu_ps(r2 + x + 1);
+        const __m256 r0c = _mm256_loadu_ps(r0 + x), r2c = _mm256_loadu_ps(r2 + x);
+        // gx = (r0[xp] + 2*r1[xp] + r2[xp] - r0[xm] - 2*r1[xm] - r2[xm]) * 0.25
+        __m256 g = _mm256_add_ps(r0p, _mm256_mul_ps(two, r1p));
+        g = _mm256_add_ps(g, r2p);
+        g = _mm256_sub_ps(g, r0m);
+        g = _mm256_sub_ps(g, _mm256_mul_ps(two, r1m));
+        g = _mm256_sub_ps(g, r2m);
+        _mm256_storeu_ps(dxr + x, _mm256_mul_ps(g, q));
+        // gy = (r2[xm] + 2*r2[x] + r2[xp] - r0[xm] - 2*r0[x] - r0[xp]) * 0.25
+        __m256 h = _mm256_add_ps(r2m, _mm256_mul_ps(two, r2c));
+        h = _mm256_add_ps(h, r2p);
+        h = _mm256_sub_ps(h, r0m);
+        h = _mm256_sub_ps(h, _mm256_mul_ps(two, r0c));
+        h = _mm256_sub_ps(h, r0p);
+        _mm256_storeu_ps(dyr + x, _mm256_mul_ps(h, q));
+    }
+    for (; x < w - 1; ++x) scalarPx(x);
+    if (w >= 2) scalarPx(w - 1);  // 右边界列 (x+1 clamp)
+}
+// 向量化的 mag = sqrt(gx^2 + gy^2) 全图计算 (IEEE sqrt 逐位一致)
+SM_TARGET_AVX2 __attribute__((optimize("-ffp-contract=off")))
+static void sqrMagAVX2(const float* __restrict gxp, const float* __restrict gyp,
+                       float* __restrict mp, size_t n) {
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) {
+        const __m256 a = _mm256_mul_ps(_mm256_loadu_ps(gxp + i), _mm256_loadu_ps(gxp + i));
+        const __m256 b = _mm256_mul_ps(_mm256_loadu_ps(gyp + i), _mm256_loadu_ps(gyp + i));
+        _mm256_storeu_ps(mp + i, _mm256_sqrt_ps(_mm256_add_ps(a, b)));
+    }
+    for (; i < n; ++i)
+        mp[i] = std::sqrt(gxp[i] * gxp[i] + gyp[i] * gyp[i]);
 }
 // Sobel/4 + 单位方向归一化 (rsqrt + 1 次牛顿迭代), 直接写入 padded 字段
 SM_TARGET_AVX2
@@ -394,8 +550,23 @@ EdgePointSet cannyPoints(const Image32f& img, float minContrast, int minSegLen) 
     smoothedGradients(img, gx, gy);
 
     Image32f mag(w, h);
-    for (size_t i = 0; i < mag.data.size(); ++i)
-        mag.data[i] = std::sqrt(gx.data[i] * gx.data[i] + gy.data[i] * gy.data[i]);
+    {
+        // mag = sqrt(gx^2 + gy^2): IEEE sqrt 标量/向量都正确舍入, 逐位一致
+        const size_t n = mag.data.size();
+        const float* __restrict gxp = gx.data.data();
+        const float* __restrict gyp = gy.data.data();
+        float* __restrict mp = mag.data.data();
+#if defined(IP_X86)
+        static const bool kMagAVX2 = std::getenv("SM_NO_AVX2") == nullptr && ipHasAVX2();
+        if (kMagAVX2) {
+            sqrMagAVX2(gxp, gyp, mp, n);
+        } else
+#endif
+        {
+            for (size_t i = 0; i < n; ++i)
+                mp[i] = std::sqrt(gxp[i] * gxp[i] + gyp[i] * gyp[i]);
+        }
+    }
 
     // 非极大值抑制: 沿真实梯度方向取两个亚像素邻居, 双线性插值幅值后比较
     // 旧实现按 |atan2(gy,gx)| 把方向量化为 4 档 (每 45° 一档) 再比较固定邻居, 缺陷:

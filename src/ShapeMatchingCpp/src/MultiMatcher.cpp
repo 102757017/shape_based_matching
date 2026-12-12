@@ -262,9 +262,10 @@ bool MultiMatcher::refineIcp(int tplId, const Image8& search, ScoredMatch& s,
     IcpScene scene;
     scene.build(spts, mcd);
     if (!refineIcpOnScene(scene, e, s, MP)) return false;
-    // 精化被采纳: 位姿变了, 极性判定在新位姿上重算 (需要搜索图第 0 层梯度场)
+    // 精化被采纳: 位姿变了, 极性判定在新位姿上重算 (需要搜索图第 0 层梯度场;
+    // 复用上方 toFloat 结果, 省一次全图转换)
     GradField gf0;
-    gradientField(toFloat(search), st, gf0, false);
+    gradientField(f0, st, gf0, false);
     e->sm->evalPolarity(gf0, s.m);
     return true;
 }

@@ -359,6 +359,11 @@ static float scorePad(const GradField& g, const RotNN& m, int base, float ref, b
 // 分数语义与逐位置评分完全一致 (sum of max(0, dot)/n), 仅计算顺序不同。
 // 顶层字段极小 (如 91x74 = 6.5KB), 整个 acc 图驻留 L1 缓存, 带宽不是瓶颈。
 //
+// 行内寄存器累加 (v2): 旧版每点对 acc 做整图读-改-写, (ty,tx) 上形成长度 n 的
+//   store->load 转发依赖链 (延迟 ~10 周期/点)。v2 改为行主序: 每行用 ymm 寄存器
+//   累加全部 n 个点的贡献, 整行只写一次 —— 依赖链变成可并行的 FMA 吞吐,
+//   且省掉 acc 的全部中间读写。输出元素仍按 j 升序累加, 与旧版逐位一致。
+//
 // 安全性: 源行/列由 padTop 保证 (padTop >= rTop*1.1 + 3 > rTop + 1), 因此
 //   (ty+padTop+iy) in [padTop-rTop, padTop+H0-1+rTop] 恒在 [0, g.h) 内,
 //   列同理 -> 免边界检查。调用方必须维持该 pad 约定 (find() 中已满足)。
@@ -377,31 +382,39 @@ static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
     const float* __restrict gdy = g.dy.data();
     acc.assign((size_t)W0 * H0, 0.f);
     const __m256 vzero = _mm256_setzero_ps();
-    for (int j = 0; j < n; ++j) {
-        const int iy = iyv[j], ix = ixv[j];
-        const float ax = mdx[j], ay = mdy[j];
-        const __m256 vax = _mm256_set1_ps(ax);
-        const __m256 vay = _mm256_set1_ps(ay);
-        const int srcRow0 = padTop + iy;
-        const int srcCol0 = padTop + ix;
-        for (int ty = 0; ty < H0; ++ty) {
-            const float* s1 = gdx + (size_t)(srcRow0 + ty) * Wp + srcCol0;
-            const float* s2 = gdy + (size_t)(srcRow0 + ty) * Wp + srcCol0;
-            float* a = acc.data() + (size_t)ty * W0;
-            int tx = 0;
-            for (; tx + 8 <= W0; tx += 8) {
-                __m256 va = _mm256_loadu_ps(a + tx);
-                __m256 d = _mm256_mul_ps(vax, _mm256_loadu_ps(s1 + tx));
-                d = _mm256_fmadd_ps(vay, _mm256_loadu_ps(s2 + tx), d);
-                if constexpr (kAbs) va = _mm256_add_ps(va, _mm256_andnot_ps(vzero, d));
-                else va = _mm256_add_ps(va, _mm256_max_ps(d, vzero));
-                _mm256_storeu_ps(a + tx, va);
+    constexpr int NB = 8;             // 每块 8 个 ymm 累加器 = 64 列 (16 个 ymm 寄存器内)
+    const int CW = NB * 8;            // 块宽 64 列
+    for (int ty = 0; ty < H0; ++ty) {
+        float* a = acc.data() + (size_t)ty * W0;
+        // 列分块 (W0 > 64 时字段行重读, 顶层 W0 通常 <= 64)
+        for (int xb = 0; xb < W0; xb += CW) {
+            const int wcol = std::min(CW, W0 - xb);
+            const int nfull = wcol / 8;
+            __m256 v[NB];
+            for (int b = 0; b < nfull; ++b) v[b] = vzero;
+            float tail[NB * 8] = {};   // 尾列 (<8) 标量累加
+            for (int j = 0; j < n; ++j) {
+                const float ax = mdx[j], ay = mdy[j];
+                const __m256 vax = _mm256_set1_ps(ax);
+                const __m256 vay = _mm256_set1_ps(ay);
+                const size_t src = (size_t)(padTop + iyv[j] + ty) * Wp + padTop + ixv[j] + xb;
+                const float* s1 = gdx + src;
+                const float* s2 = gdy + src;
+                for (int b = 0; b < nfull; ++b) {
+                    __m256 d = _mm256_mul_ps(vax, _mm256_loadu_ps(s1 + 8 * b));
+                    d = _mm256_fmadd_ps(vay, _mm256_loadu_ps(s2 + 8 * b), d);
+                    if constexpr (kAbs) d = _mm256_andnot_ps(vzero, d);
+                    else d = _mm256_max_ps(d, vzero);
+                    v[b] = _mm256_add_ps(v[b], d);
+                }
+                for (int c = nfull * 8; c < wcol; ++c) {
+                    const float d = ax * s1[c] + ay * s2[c];
+                    if constexpr (kAbs) tail[c - nfull * 8] += std::fabs(d);
+                    else tail[c - nfull * 8] += d > 0.f ? d : 0.f;
+                }
             }
-            for (; tx < W0; ++tx) {
-                const float d = ax * s1[tx] + ay * s2[tx];
-                if constexpr (kAbs) a[tx] += std::fabs(d);
-                else a[tx] += d > 0.f ? d : 0.f;
-            }
+            for (int b = 0; b < nfull; ++b) _mm256_storeu_ps(a + xb + 8 * b, v[b]);
+            for (int c = nfull * 8; c < wcol; ++c) a[xb + c] = tail[c - nfull * 8];
         }
     }
 }
