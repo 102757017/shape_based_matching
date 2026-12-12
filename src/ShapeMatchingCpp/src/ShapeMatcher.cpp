@@ -194,6 +194,7 @@ static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, in
     const __m256i vmaxIdx = _mm256_set1_epi32(g.w * g.h - 1);
     const __m256i vzeroi = _mm256_setzero_si256();
     const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vsign = _mm256_set1_ps(-0.0f);   // 符号位掩码: andnot 后 = |d|
     __m256 vsum = vzero;
     float tail = 0.f;
     int i = 0;
@@ -206,7 +207,7 @@ static inline float scoreSafeAVX2(const GradField& g, const RotNN& m, int tx, in
         const __m256 vgy = _mm256_i32gather_ps(gdy, vcl, 4);
         __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
         vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
-        if constexpr (kAbs) vd = _mm256_andnot_ps(vzero, vd);   // 极性"任意": |dot|
+        if constexpr (kAbs) vd = _mm256_andnot_ps(vsign, vd);   // 极性"任意": |dot|
         vd = _mm256_and_ps(_mm256_max_ps(vd, vzero), _mm256_castsi256_ps(vmask));
         vsum = _mm256_add_ps(vsum, vd);
         const int c = i + 8;
@@ -315,6 +316,7 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
     const float* __restrict gdy = g.dy.data();
     const __m256i vbase = _mm256_set1_epi32(base);
     const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vsign = _mm256_set1_ps(-0.0f);   // 符号位掩码: andnot 后 = |d|
     __m256 vsum = vzero;
     float tail = 0.f;
     int i = 0;
@@ -324,7 +326,7 @@ static inline float scorePadAVX2(const GradField& g, const RotNN& m, int base, f
         const __m256 vgy = _mm256_i32gather_ps(gdy, vidx, 4);
         __m256 vd = _mm256_mul_ps(_mm256_loadu_ps(mdx + i), vgx);
         vd = _mm256_fmadd_ps(_mm256_loadu_ps(mdy + i), vgy, vd);
-        if constexpr (kAbs) vd = _mm256_andnot_ps(vzero, vd);
+        if constexpr (kAbs) vd = _mm256_andnot_ps(vsign, vd);
         vsum = _mm256_add_ps(vsum, _mm256_max_ps(vd, vzero));
         const int c = i + 8;
         const float s = hsum128(_mm_add_ps(_mm256_castps256_ps128(vsum), _mm256_extractf128_ps(vsum, 1)));
@@ -382,6 +384,7 @@ static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
     const float* __restrict gdy = g.dy.data();
     acc.assign((size_t)W0 * H0, 0.f);
     const __m256 vzero = _mm256_setzero_ps();
+    const __m256 vsign = _mm256_set1_ps(-0.0f);   // 符号位掩码: andnot 后 = |d|
     constexpr int NB = 8;             // 每块 8 个 ymm 累加器 = 64 列 (16 个 ymm 寄存器内)
     const int CW = NB * 8;            // 块宽 64 列
     for (int ty = 0; ty < H0; ++ty) {
@@ -403,7 +406,7 @@ static void scanTopRowAVX2(const GradField& g, const RotNN& m, int padTop,
                 for (int b = 0; b < nfull; ++b) {
                     __m256 d = _mm256_mul_ps(vax, _mm256_loadu_ps(s1 + 8 * b));
                     d = _mm256_fmadd_ps(vay, _mm256_loadu_ps(s2 + 8 * b), d);
-                    if constexpr (kAbs) d = _mm256_andnot_ps(vzero, d);
+                    if constexpr (kAbs) d = _mm256_andnot_ps(vsign, d);
                     else d = _mm256_max_ps(d, vzero);
                     v[b] = _mm256_add_ps(v[b], d);
                 }
