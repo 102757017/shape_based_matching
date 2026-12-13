@@ -1169,13 +1169,14 @@ static Image8 maxPool2(const Image8& s) {
 }
 static void applyDysmToFields(const Image8& dysm, std::vector<GradField>& fields,
                               const std::vector<int>& padOf, int L,
-                              int refW, int refH) {
+                              int refW, int refH, int lStart = 0) {
     if (dysm.data.empty() || dysm.w != refW || dysm.h != refH) return;  // 尺寸不符 -> 忽略
     std::vector<Image8> mp;
     mp.reserve(L);
     mp.push_back(dysm);
     for (int l = 1; l < L; ++l) mp.push_back(maxPool2(mp.back()));
-    for (int l = 0; l < L; ++l) {
+    // lStart = 1: L0 已窗口化 (fields[0] 无全图缓冲), 屏蔽在 fillFieldWindowL0 内应用
+    for (int l = lStart; l < L; ++l) {
         if (l >= (int)fields.size()) break;
         const Image8& mk = mp[l];
         GradField& f = fields[l];
@@ -1191,24 +1192,6 @@ static void applyDysmToFields(const Image8& dysm, std::vector<GradField>& fields
     }
 }
 
-// 按阈值清零梯度场弱梯度 (与逐像素阈值计算逐位一致): mag < thr 的像素 dx/dy 清零。
-// 仅配合 threshold=0 + withMag=true 建的场使用 (mag 覆盖全部像素)。
-// mag 本身不清零: 它只在本函数判定用, 之后调用方释放 (dx/dy 才是评分输入)。
-static void applyFieldMinContrast(GradField& f, float thr) {
-    const size_t n = (size_t)f.w * f.h;
-    float* dxp = f.dx.data();
-    float* dyp = f.dy.data();
-    const float* mp = f.mag.data();
-    const int nth = std::max(1u, std::thread::hardware_concurrency());
-    parallelFor(nth, nth, [&](int tid, int) {
-        const size_t chunk = (n + nth - 1) / nth;
-        const size_t i0 = std::min(n, (size_t)tid * chunk), i1 = std::min(n, i0 + chunk);
-        for (size_t i = i0; i < i1; ++i) {
-            if (mp[i] < thr) { dxp[i] = 0.f; dyp[i] = 0.f; }
-        }
-    });
-}
-
 void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
                    const Image8* dysm, PreparedSearch& out, double tplMinContrastForAuto) {
     int Ls = std::max(1, levels);
@@ -1218,38 +1201,64 @@ void prepareSearch(const Image8& searchImg, int levels, double maxR0, float sear
     buildPyramid(searchImg, out.pyr, Ls);
     out.fields.resize(Ls);
     out.padOf.assign(Ls, 0);
+    // L0 场窗口化: L0 场只被 level0 候选窗口采样与 evalPolarity 消费, L>=2 时
+    // 不建全图场 (首帧后缓冲容量跨帧复用, 窗口外旧值不会被读); L==1 顶层即 L0,
+    // 顶层穷尽扫描必须全图场。平滑缓存/窗口化标志/屏蔽指针一并写入 (ICP 精化后
+    // evalPolarity 重算也要按窗口补场)。
+    out.l0Windowed = (Ls >= 2);
+    out.dysmShield = dysm;
     const bool autoThr = (searchThr <= 0);
     static const bool kProfPrep = std::getenv("SM_PROF_PREP") != nullptr;
     double _tq = kProfPrep ? nowMs() : 0;
-    double _tPyr = 0, _tL0 = 0, _tInfer = 0, _tApply = 0;
-    for (int l = 0; l < Ls; ++l) {
-        if (l >= 1) {
-            // l=0 已处理完 (自动模式下 out.searchThr 已推导), 粗层用同一阈值
-            const int pad = (int)std::ceil(maxR0 / std::pow(2.0, l) * 1.1) + 3;
-            gradientFieldPadded(out.pyr[l], out.searchThr, pad, out.fields[l]);
-            out.padOf[l] = pad;
-        } else if (autoThr) {
-            // 自动阈值: L0 以 thr=0 建场并保留 mag, 幅值直方图融合在建场内核里
-            // (一次平滑/平方和, 免独立 infer 路径对整图的重复 toFloat/平滑/扫描),
-            // 由直方图推导阈值后统一清零 dx/dy; mag 判定完即弃用。
-            std::vector<uint32_t> hist;
-            if (kProfPrep) _tPyr = nowMs();
-            gradientField(out.pyr[0], 0.0f, out.fields[0], true, &hist);
-            if (kProfPrep) _tL0 = nowMs();
-            out.searchThr = inferThrFromHist(hist.data(), SM_MAG_HIST_BINS,
-                                             (uint64_t)out.fields[0].mag.size(), tplMinContrastForAuto);
-            if (kProfPrep) _tInfer = nowMs();
-            applyFieldMinContrast(out.fields[0], out.searchThr);
-            if (kProfPrep) _tApply = nowMs();
-            // mag 判定完即弃用 (不清容量: 跨帧复用缓冲避免每帧重分配/缺页)
-        } else {
-            gradientField(out.pyr[0], searchThr, out.fields[0], false);
-        }
+    double _tPyr = 0, _tL0 = 0, _tInfer = 0, _tL14 = 0;
+    if (!out.l0Windowed) {
+        // L==1: 全图 L0 场 (旧路径)
+        gradientField(out.pyr[0], autoThr ? 1.5f : searchThr, out.fields[0], false);
+        if (kProfPrep) _tL0 = nowMs();
+    } else if (autoThr) {
+        // 自动阈值: 不建全图 L0 场 —— 直方图专用趟 (与旧 gradientField(withMag=true)
+        // 的直方图逐位一致, 免 ~70MB/帧 的场写入+清零趟); 单趟流式, 平滑行环形
+        // 缓冲不出线程 (免全图平滑中间缓冲的 DRAM 写+回读)。
+        std::vector<uint32_t> hist;
+        if (kProfPrep) _tPyr = nowMs();
+        magHistogramL0(out.pyr[0], hist);
+        if (kProfPrep) _tL0 = nowMs();
+        out.searchThr = inferThrFromHist(hist.data(), SM_MAG_HIST_BINS,
+                                         (uint64_t)out.pyr[0].w * out.pyr[0].h,
+                                         tplMinContrastForAuto);
+        if (kProfPrep) _tInfer = nowMs();
+        out.fields[0].w = out.pyr[0].w;
+        out.fields[0].h = out.pyr[0].h;
+        out.fields[0].dx.clear();
+        out.fields[0].dy.clear();
+        out.fields[0].mag.clear();
+    } else {
+        // 手动阈值: 直接按 thr 窗口建场 (level0 前补齐), 这里只记尺寸
+        out.fields[0].w = out.pyr[0].w;
+        out.fields[0].h = out.pyr[0].h;
+        out.fields[0].dx.clear();
+        out.fields[0].dy.clear();
+        out.fields[0].mag.clear();
     }
-    if (dysm) applyDysmToFields(*dysm, out.fields, out.padOf, Ls, searchImg.w, searchImg.h);
-    if (kProfPrep)
-        std::printf("[profp] pyr: %.1f  L0field(+hist): %.1f  infer: %.2f  apply: %.1f  L1-4: %.1f\n",
-                    _tPyr - _tq, _tL0 - _tPyr, _tInfer - _tL0, _tApply - _tInfer, nowMs() - _tApply);
+    for (int l = 1; l < Ls; ++l) {
+        const int pad = (int)std::ceil(maxR0 / std::pow(2.0, l) * 1.1) + 3;
+        gradientFieldPadded(out.pyr[l], out.searchThr, pad, out.fields[l]);
+        out.padOf[l] = pad;
+    }
+    if (kProfPrep) _tL14 = nowMs();
+    if (dysm) applyDysmToFields(*dysm, out.fields, out.padOf, Ls, searchImg.w, searchImg.h,
+                                out.l0Windowed ? 1 : 0);
+    if (kProfPrep) {
+        // 分段计时的空档取值依赖路径, 统一用"距离上一时间戳"口径打印
+        double tPrev = _tq;
+        double tHistOrBuild = (_tL0 > 0) ? _tL0 - _tq : 0.0;
+        if (out.l0Windowed && autoThr) tPrev = _tL0;   // hist 趟终点
+        double tInfer = (_tInfer > 0) ? _tInfer - tPrev : 0.0;
+        double tL14 = _tL14 - ((_tInfer > 0) ? _tInfer : (_tL0 > 0 ? _tL0 : _tq));
+        std::printf("[profp] pyr: %.1f  L0(%s): %.1f  infer: %.2f  L1-4: %.1f  dysm: %.1f\n",
+                    _tPyr - _tq, out.l0Windowed ? (autoThr ? "hist" : "skip") : "full",
+                    tHistOrBuild, tInfer, tL14, nowMs() - _tL14);
+    }
 }
 
 // ---------------- 搜索匹配 ----------------
@@ -1281,8 +1290,12 @@ std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const Match
     std::vector<Image32f>& pyr = I.pyrPool;          // 跨帧复用
     buildPyramid(searchImg, pyr, Ls);
     std::vector<GradField>& fields = I.fieldPool;    // 跨帧复用 (clear 保 capacity)
+    const bool l0Win = (Ls >= 2);                    // L0 场窗口化 (L==1 顶层即 L0 须全图)
     if ((int)fields.size() < Ls) fields.resize(Ls);
-    for (int l = 0; l < Ls; ++l) { fields[l].dx.clear(); fields[l].dy.clear(); fields[l].mag.clear(); }
+    for (int l = 0; l < Ls; ++l) {
+        if (l == 0 && l0Win) continue;   // L0 窗口化: 保留缓冲容量/旧帧数据 (窗口外不被读)
+        fields[l].dx.clear(); fields[l].dy.clear(); fields[l].mag.clear();
+    }
     std::vector<int> padOf(Ls, 0);
     // 搜索侧梯度清零阈值: 远低于模版侧 minContrast, 弱光/离焦图像的方向信号仍有效。
     // 本独立路径 (含建模期自检) 的 0 = 内部固定回退 1.5; 多模板/门面路径的自动推导
@@ -1291,6 +1304,11 @@ std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const Match
     const double r0max = I.diameter * 0.5;
     double _t0 = P.verbose ? nowMs() : 0;
     for (int l = 0; l < Ls; ++l) {
+        if (l == 0 && l0Win) {
+            // L0 窗口化: 只记尺寸, level0 阶段按候选窗口补齐 (fillFieldWindowL0)
+            fields[0].w = pyr[0].w; fields[0].h = pyr[0].h;
+            continue;
+        }
         if (l >= 1) {
             const int pad = (int)std::ceil(r0max / std::pow(2.0, l) * 1.1) + 3;
             gradientFieldPadded(pyr[l], searchThr, pad, fields[l]);  // 融合 pad 写入, 免整图 memcpy
@@ -1299,9 +1317,9 @@ std::vector<MatchResult> ShapeMatcher::find(const Image8& searchImg, const Match
             gradientField(pyr[l], searchThr, fields[l], false);
         }
     }
-    if (dysm) applyDysmToFields(*dysm, fields, padOf, Ls, searchImg.w, searchImg.h);
+    if (dysm) applyDysmToFields(*dysm, fields, padOf, Ls, searchImg.w, searchImg.h, l0Win ? 1 : 0);
     if (P.verbose) std::printf("[time] fields: %.1f ms\n", nowMs() - _t0);
-    return findCore(fields, padOf, P, region);
+    return findCore(pyr[0], dysm, l0Win, searchThr, fields, padOf, P, region);
 }
 
 // 在共享 PreparedSearch 上查找 (多模板: 金字塔/梯度场只建一次)
@@ -1309,25 +1327,33 @@ std::vector<MatchResult> ShapeMatcher::findPrepared(const PreparedSearch& ps, co
     const Impl& I = *impl_;
     if (ps.L < I.L || (int)ps.fields.size() < I.L || (int)ps.padOf.size() < I.L) return {};
     MatcherParams P = mergeFindParams(I.P, I.rep.suggestMinScore, fp);
-    return findCore(ps.fields, ps.padOf, P, ps.region);
+    return findCore(ps.pyr[0], ps.dysmShield, ps.l0Windowed, ps.searchThr,
+                    ps.fields, ps.padOf, P, ps.region);
 }
 
 // 核心匹配流程: 顶层穷尽扫描 -> 逐层精化 -> 原图层亚像素 -> 重叠抑制。
 // 极性"任意"走 |dot| 评分内核 (kAbs=true); "相同"/"相反"共用原内核 (相反已在建模时把
 // 方向取反)。按模板参数编译期分派, 热循环内无分支。
-std::vector<MatchResult> ShapeMatcher::findCore(const std::vector<GradField>& fields,
+std::vector<MatchResult> ShapeMatcher::findCore(const Image32f& img0,
+                                                const Image8* dysm0,
+                                                bool l0Windowed, float l0Thr,
+                                                const std::vector<GradField>& fields,
                                                 const std::vector<int>& padOf,
                                                 const MatcherParams& P,
                                                 const Image8* region) const {
-    if (P.polarity == PolarityIgnore) return findCoreT<true>(fields, padOf, P, region);
-    return findCoreT<false>(fields, padOf, P, region);
+    if (P.polarity == PolarityIgnore)
+        return findCoreT<true>(img0, dysm0, l0Windowed, l0Thr, fields, padOf, P, region);
+    return findCoreT<false>(img0, dysm0, l0Windowed, l0Thr, fields, padOf, P, region);
 }
 
 template <bool kAbs>
-std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& fields,
-                                                  const std::vector<int>& padOf,
-                                                  const MatcherParams& P,
-                                                  const Image8* region) const {
+std::vector<MatchResult> ShapeMatcher::findCoreT(const Image32f& img0,
+                                                 const Image8* dysm0,
+                                                 bool l0Windowed, float l0Thr,
+                                                 const std::vector<GradField>& fields,
+                                                 const std::vector<int>& padOf,
+                                                 const MatcherParams& P,
+                                                 const Image8* region) const {
     const Impl& I = *impl_;
     const int nt = P.threads > 0 ? P.threads : std::max(1, (int)std::thread::hardware_concurrency());
     const int L = I.L, top = L - 1;
@@ -1661,6 +1687,31 @@ std::vector<MatchResult> ShapeMatcher::findCoreT(const std::vector<GradField>& f
     // ================= 原图层 (level 0): 精化 + 亚像素抛物线拟合 =================
     // 候选数保持 8: 弱梯度图上真实候选的 L1 排名可能靠后, 截断会导致丢目标
     if ((int)cands.size() > 8) cands.resize(8);
+    // ---- L0 窗口场填充 (窗口化模式: fields[0] 无全图缓冲, 只有候选窗口有效) ----
+    // L0 场仅被本阶段 (scoreSafe/scoreBilinear 在候选 ±r0max 内采样) 与随后
+    // evalPolarity (结果位姿 ±r0max, 与候选差 <= ~6px) 消费, 故按候选窗口补场
+    // 即可; 窗口内与全图建场逐位一致 (同一内核), 窗口外旧值不被读。
+    // 填充须在评分 parallelFor 之前串行完成 (窗口可能重叠, 并行写有竞争)。
+    if (l0Windowed && !cands.empty()) {
+        double _tw = P.verbose ? nowMs() : 0;
+        const int winR = (int)std::ceil(I.diameter * 0.5) + 8;
+        // 中心距 <= 2 格 (L0 px) 的候选窗口几乎重合: 同窗口只填一次 (列段重复拷贝
+        // 无意义; 窗口半径含 +8 余量, 平移/亚像素漂移 <= 6px, 覆盖充分)
+        std::vector<int> cxy;
+        cxy.reserve(cands.size() * 2);
+        int lastX = -(1 << 29), lastY = -(1 << 29);
+        for (const Cand& c : cands) {
+            const int cx = (int)(c.x * 2.f), cy = (int)(c.y * 2.f);   // L1 -> L0 (与 level0 映射一致)
+            if (std::abs(cx - lastX) <= 2 && std::abs(cy - lastY) <= 2) continue;
+            cxy.push_back(cx); cxy.push_back(cy);
+            lastX = cx; lastY = cy;
+        }
+        fillFieldWindowsL0(img0, l0Thr, dysm0, cxy.data(), (int)(cxy.size() / 2),
+                           winR, const_cast<GradField&>(fields[0]));
+        if (P.verbose)
+            std::printf("[time] L0 window fill: %.1f ms (cands=%zu wins=%zu)\n",
+                        nowMs() - _tw, cands.size(), cxy.size() / 2);
+    }
     _t0 = P.verbose ? nowMs() : 0;
     const GradField& f0 = fields[0];
     const Impl::Level& lv0 = I.lv[0];

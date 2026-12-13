@@ -37,6 +37,12 @@ SM_TARGET_AVX2 SM_NO_FP_CONTRACT
 static void sobel3x3RowAVX2(const float* __restrict r0, const float* __restrict r1,
                             const float* __restrict r2, float* __restrict dxr,
                             float* __restrict dyr, int w);
+// Sobel+归一化的幅值直方图专用内核 (自动阈值推导): 与 sobelNormMagRowAVX2
+// 同一 gx/gy/mag2/sqrt 算术链与分箱, 但不写 dx/dy/mag 数组 —— L0 幅值直方图
+// 趟省掉全部场写入 (见 magHistogramL0)
+SM_TARGET_AVX2
+static void sobelMagHistRowAVX2(const float* __restrict r0, const float* __restrict r1,
+                                const float* __restrict r2, int w, uint32_t* __restrict hist);
 #endif
 
 // ---------------- 基本转换 ----------------
@@ -491,6 +497,44 @@ static void sobelNormMagRowAVX2(const float* __restrict r0, const float* __restr
     for (; x < w - 1; ++x) scalarPx(x);
     if (w >= 2) scalarPx(w - 1);
 }
+
+// Sobel+归一化的幅值直方图专用内核: 与 sobelNormMagRowAVX2 的 gx/gy/mag2/
+// sqrt(mag2) 算术链与分箱逐位一致, 仅去掉 dx/dy/mag 写入 (rsqrt 反归一化也
+// 一并省去)。供 magHistogramL0 (自动搜索阈值) 使用, 与旧 gradientField
+// (withMag=true) 的直方图逐位一致。
+SM_TARGET_AVX2
+static void sobelMagHistRowAVX2(const float* __restrict r0, const float* __restrict r1,
+                                const float* __restrict r2, int w, uint32_t* __restrict hist) {
+    const __m256 q = _mm256_set1_ps(0.25f), two = _mm256_set1_ps(2.f);
+    auto scalarPx = [&](int x) {
+        const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+        float gx = (r0[xp] + 2.f * r1[xp] + r2[xp] - r0[xm] - 2.f * r1[xm] - r2[xm]) * 0.25f;
+        float gy = (r2[xm] + 2.f * r2[x] + r2[xp] - r0[xm] - 2.f * r0[x] - r0[xp]) * 0.25f;
+        float m = std::sqrt(gx * gx + gy * gy);
+        int b = (int)(m * 4.0f);
+        hist[b < 0 ? 0 : (b >= SM_MAG_HIST_BINS ? SM_MAG_HIST_BINS - 1 : b)]++;
+    };
+    scalarPx(0);
+    int x = 1;
+    alignas(32) float m8[8];
+    for (; x + 8 <= w - 1; x += 8) {
+        const __m256 gx = _mm256_mul_ps(_mm256_sub_ps(
+            _mm256_add_ps(_mm256_loadu_ps(r0 + x + 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r1 + x + 1)), _mm256_loadu_ps(r2 + x + 1))),
+            _mm256_add_ps(_mm256_loadu_ps(r0 + x - 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r1 + x - 1)), _mm256_loadu_ps(r2 + x - 1)))), q);
+        const __m256 gy = _mm256_mul_ps(_mm256_sub_ps(
+            _mm256_add_ps(_mm256_loadu_ps(r2 + x - 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r2 + x)), _mm256_loadu_ps(r2 + x + 1))),
+            _mm256_add_ps(_mm256_loadu_ps(r0 + x - 1), _mm256_add_ps(_mm256_mul_ps(two, _mm256_loadu_ps(r0 + x)), _mm256_loadu_ps(r0 + x + 1)))), q);
+        const __m256 mag2 = _mm256_fmadd_ps(gx, gx, _mm256_mul_ps(gy, gy));
+        const __m256 magv = _mm256_sqrt_ps(mag2);   // 幅值用精确 sqrt (与旧路径分箱基准一致)
+        _mm256_store_ps(m8, magv);
+        for (int k = 0; k < 8; ++k) {
+            int b = (int)(m8[k] * 4.0f);
+            hist[b < 0 ? 0 : (b >= SM_MAG_HIST_BINS ? SM_MAG_HIST_BINS - 1 : b)]++;
+        }
+    }
+    for (; x < w - 1; ++x) scalarPx(x);
+    if (w >= 2) scalarPx(w - 1);
+}
 #endif  // IP_X86
 
 void gradientFieldPadded(const Image32f& img, float minContrast, int pad, GradField& out) {
@@ -666,6 +710,215 @@ void gradientField(const Image32f& img, float minContrast, GradField& out, bool 
         for (const auto& h : threadHist)
             for (int b = 0; b < SM_MAG_HIST_BINS; ++b) (*magHistOut)[b] += h[b];
     }
+}
+
+// ---------------- L0 幅值直方图 + 窗口建场 (性能: 免全图 L0 场) ----------------
+// L0 场只被 level0 候选窗口采样与 evalPolarity 消费 (见 findCoreT/evalPolarity),
+// 全图建场+阈值清零趟 (~70MB/帧内存流量) 是纯浪费: 直方图用单趟流式内核
+// (平滑行环形缓冲不出线程), L0 场由 fillFieldWindowsL0 按候选窗口补齐。
+
+// 流式直方图的行 sobel (由 magHistogramL0 的环形缓冲驱动); 行 y 的邻行
+// (clamp 后) 必须已在 rows 环形缓冲内, 否则结果未定义 (调用方保证)。
+static inline void histRow(int y0, int y1, int y, float* const* rows, int w, int h,
+                           uint32_t* hrow, bool useAVX2) {
+    if (y < y0 || y >= y1 || y < 0) return;
+    const int ym = std::max(0, y - 1), yp = std::min(h - 1, y + 1);
+    const float* r0 = rows[(size_t)ym % 3];
+    const float* r1 = rows[(size_t)y % 3];
+    const float* r2 = rows[(size_t)yp % 3];
+#if defined(IP_X86)
+    if (useAVX2) { sobelMagHistRowAVX2(r0, r1, r2, w, hrow); return; }
+#endif
+    {
+        for (int x = 0; x < w; ++x) {
+            const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+            float gx = (r0[xp] + 2.f * r1[xp] + r2[xp] - r0[xm] - 2.f * r1[xm] - r2[xm]) * 0.25f;
+            float gy = (r2[xm] + 2.f * r2[x] + r2[xp] - r0[xm] - 2.f * r0[x] - r0[xp]) * 0.25f;
+            float m = std::sqrt(gx * gx + gy * gy);
+            int b = (int)(m * 4.0f);
+            hrow[b < 0 ? 0 : (b >= SM_MAG_HIST_BINS ? SM_MAG_HIST_BINS - 1 : b)]++;
+        }
+    }
+}
+
+// 单趟流式幅值直方图: 各线程分块, 块内 3 行环形缓冲先 gauss5H 再
+// sobelMagHistRowAVX2; 平滑值不出线程 (缓存驻留), 免全图平滑中间缓冲的
+// DRAM 写+回读。gauss/sobel 内核与 gradientField 完全一致, 数值逐位一致
+// (邻块 halo 行在块内重复计算)。直方图分线程计数后整数归并 (可交换)。
+void magHistogramL0(const Image32f& img, std::vector<uint32_t>& hist) {
+    const int w = img.w, h = img.h;
+    hist.assign(SM_MAG_HIST_BINS, 0u);
+    if (w <= 0 || h <= 0) return;
+    static const float k5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
+#if defined(IP_X86)
+    static thread_local bool histAvx2 = ipHasAVX2();
+    const bool useAVX2 = histAvx2;
+#endif
+    const int nth = std::max(1u, std::thread::hardware_concurrency());
+    auto rangeOf = [&](int tid, int& y0, int& y1) {
+        int chunk = (h + nth - 1) / nth;
+        y0 = std::min(h, tid * chunk);
+        y1 = std::min(h, y0 + chunk);
+    };
+    std::vector<std::vector<uint32_t>> threadHist((size_t)nth);
+    for (auto& hh : threadHist) hh.assign(SM_MAG_HIST_BINS, 0u);
+    parallelFor(nth, nth, [&](int tid, int) {
+        int y0, y1; rangeOf(tid, y0, y1);
+        if (y0 >= y1) return;
+        // gauss 行范围含 sobel 所需的上下 halo 各 1 行 (边界 clamp 后仍逐位一致)
+        const int gr0 = std::max(0, y0 - 1), gr1 = std::min(h - 1, y1);   // [gr0, gr1]
+        std::vector<float> ringBuf((size_t)3 * w);   // 3 行环形缓冲 (块内复用)
+        float* rows[3] = {ringBuf.data(), ringBuf.data() + w, ringBuf.data() + 2 * (size_t)w};
+        uint32_t* hrow = threadHist[(size_t)tid].data();
+        for (int r = gr0; r <= gr1; ++r) {
+            const float* row = &img.data[(size_t)r * w];
+            float* trow = rows[(size_t)r % 3];
+#if defined(IP_X86)
+            if (useAVX2) gauss5H(row, trow, w, k5);
+            else
+#endif
+            {
+                for (int x = 0; x < w; ++x) {
+                    float acc = 0.f;
+                    for (int i = -2; i <= 2; ++i) {
+                        int xx = std::min(w - 1, std::max(0, x + i));
+                        acc += k5[i + 2] * row[xx];
+                    }
+                    trow[x] = acc;
+                }
+            }
+            histRow(y0, y1, r - 1, rows, w, h, hrow, useAVX2);
+        }
+        // 末行收尾: y = gr1 的 sobel 需要 r = gr1+1 处才触发 (循环外补一次;
+        // yp 在图底 clamp 到 y 自身, 所需 gauss 行均已在环形缓冲内)
+        histRow(y0, y1, gr1, rows, w, h, hrow, useAVX2);
+    });
+    for (const auto& hh : threadHist)
+        for (int b = 0; b < SM_MAG_HIST_BINS; ++b) hist[b] += hh[b];
+}
+
+void fillFieldWindowsL0(const Image32f& img0, float thr, const Image8* dysm,
+                        const int* cxy, int n, int winR, GradField& f0) {
+    const int w = img0.w, h = img0.h;
+    if (w <= 0 || h <= 0 || n <= 0) return;
+    // 各候选的窗口范围 (clamp 到图内)
+    int gx0 = w, gx1 = -1, gy0 = h, gy1 = -1;
+    struct Win { int x0, x1, y0, y1; };
+    std::vector<Win> wins((size_t)n);
+    for (int i = 0; i < n; ++i) {
+        Win& v = wins[(size_t)i];
+        v.x0 = std::max(0, cxy[2 * i + 0] - winR);
+        v.x1 = std::min(w - 1, cxy[2 * i + 0] + winR);
+        v.y0 = std::max(0, cxy[2 * i + 1] - winR);
+        v.y1 = std::min(h - 1, cxy[2 * i + 1] + winR);
+        if (v.x1 < v.x0 || v.y1 < v.y0) { v.x0 = 1; v.x1 = 0; v.y0 = 1; v.y1 = 0; continue; }  // 空窗
+        gx0 = std::min(gx0, v.x0); gx1 = std::max(gx1, v.x1);
+        gy0 = std::min(gy0, v.y0); gy1 = std::max(gy1, v.y1);
+    }
+    if (gx1 < gx0) return;
+    // 缓冲就位: 尺寸不足才分配 (首帧 resize 清零一次; 后续帧跨帧复用容量,
+    // 窗口外旧值残留无害 —— 消费层只在候选窗口 ±r0max 内采样, 越界采样被
+    // scoreSafe 的 clamp+掩码 / bilinear 的图外返 0 拦截)
+    f0.w = w; f0.h = h;
+    if ((size_t)w * h > f0.dx.size()) f0.dx.resize((size_t)w * h);
+    if ((size_t)w * h > f0.dy.size()) f0.dy.resize((size_t)w * h);
+    f0.mag.clear();
+    // 行桶: 每行记录覆盖该行的窗口列段 (重叠窗口各自成段, 拷贝值相同无冲突)
+    std::vector<std::vector<std::pair<int, int>>> rowSegs((size_t)gy1 - gy0 + 1);
+    for (const Win& v : wins) {
+        if (v.x1 < v.x0) continue;
+        for (int y = v.y0; y <= v.y1; ++y)
+            rowSegs[(size_t)(y - gy0)].push_back({v.x0, v.x1});
+    }
+    // 横向平滑: 并集行 ±1 行间并行, gauss5H 与 gradientField 同一内核 (结果
+    // 逐位一致); 只写并集 halo 行, 其余行不触碰
+    static const float k5[5] = {1.f / 16, 4.f / 16, 6.f / 16, 4.f / 16, 1.f / 16};
+#if defined(IP_X86)
+    static thread_local bool winAvx2 = ipHasAVX2();
+    const bool useAVX2 = winAvx2;
+    static thread_local Image32f rowsTmp;
+    Image32f& smBuf = rowsTmp;
+#else
+    static thread_local Image32f rowsTmpF;
+    Image32f& smBuf = rowsTmpF;
+#endif
+    if (smBuf.w != w || smBuf.h != h) smBuf = Image32f(w, h);
+    const int ry0 = std::max(0, gy0 - 1), ry1 = std::min(h - 1, gy1 + 1);
+    {
+        const int nG = ry1 - ry0 + 1;
+        const int nthG = rowThreadCount(nG);
+        parallelFor(nthG, nthG, [&](int tid, int) {
+            const int chunk = (nG + nthG - 1) / nthG;
+            const int a0 = std::min(nG, tid * chunk), a1 = std::min(nG, a0 + chunk);
+            for (int ri = a0; ri < a1; ++ri) {
+                const int y = ry0 + ri;
+                const float* row = &img0.data[(size_t)y * w];
+                float* trow = &smBuf.data[(size_t)y * w];
+#if defined(IP_X86)
+                if (useAVX2) gauss5H(row, trow, w, k5);
+                else
+#endif
+                {
+                    for (int x = 0; x < w; ++x) {
+                        float acc = 0.f;
+                        for (int i = -2; i <= 2; ++i) {
+                            int xx = std::min(w - 1, std::max(0, x + i));
+                            acc += k5[i + 2] * row[xx];
+                        }
+                        trow[x] = acc;
+                    }
+                }
+            }
+        });
+    }
+    // 行级 sobel (行间并行, 各线程独立行缓冲; 同一行只算一次): 与 gradientField
+    // 第二趟同一内核同一调用方式 (整行宽度), 窗口内逐位一致; 仅拷贝各窗口列段。
+    const float thr2 = thr * thr;
+    const bool useDysm = dysm && dysm->w == w && dysm->h == h && !dysm->data.empty();
+    const int nRows = gy1 - gy0 + 1;
+    const int nth = rowThreadCount(nRows);
+    parallelFor(nth, nth, [&](int tid, int) {
+        static thread_local std::vector<float> segDx, segDy;
+        if ((int)segDx.size() < w) { segDx.resize(w); segDy.resize(w); }
+        const int chunk = (nRows + nth - 1) / nth;
+        const int r0 = std::min(nRows, tid * chunk), r1 = std::min(nRows, r0 + chunk);
+        for (int ri = r0; ri < r1; ++ri) {
+            const int y = gy0 + ri;
+            const int ym = std::max(0, y - 1), yp = std::min(h - 1, y + 1);
+            const float* s0 = &smBuf.data[(size_t)ym * w];
+            const float* s1 = &smBuf.data[(size_t)y * w];
+            const float* s2 = &smBuf.data[(size_t)yp * w];
+            float* dxs = segDx.data();
+            float* dys = segDy.data();
+#if defined(IP_X86)
+            if (useAVX2) sobelNormRowAVX2(s0, s1, s2, dxs, dys, w, thr2);
+            else
+#endif
+            {
+                for (int x = 0; x < w; ++x) {
+                    const int xm = std::max(0, x - 1), xp = std::min(w - 1, x + 1);
+                    float gx = (s0[xp] + 2.f * s1[xp] + s2[xp] - s0[xm] - 2.f * s1[xm] - s2[xm]) * 0.25f;
+                    float gy = (s2[xm] + 2.f * s2[x] + s2[xp] - s0[xm] - 2.f * s0[x] - s0[xp]) * 0.25f;
+                    float m = std::sqrt(gx * gx + gy * gy);
+                    if (m >= thr && m > 1e-6f) { dxs[x] = gx / m; dys[x] = gy / m; }
+                    else { dxs[x] = 0.f; dys[x] = 0.f; }
+                }
+            }
+            // 拷贝该行覆盖的各窗口列段 + 屏蔽区清零
+            float* dstDx = &f0.dx[(size_t)y * w];
+            float* dstDy = &f0.dy[(size_t)y * w];
+            const uint8_t* mrow = useDysm ? &dysm->data[(size_t)y * dysm->w] : nullptr;
+            for (const auto& seg : rowSegs[(size_t)ri]) {
+                for (int x = seg.first; x <= seg.second; ++x) {
+                    dstDx[x] = dxs[x];
+                    dstDy[x] = dys[x];
+                }
+                if (mrow)
+                    for (int x = seg.first; x <= seg.second; ++x)
+                        if (mrow[x] == 0) { dstDx[x] = 0.f; dstDy[x] = 0.f; }
+            }
+        }
+    });
 }
 
 // ---------------- 边缘 (Canny 风格) ----------------

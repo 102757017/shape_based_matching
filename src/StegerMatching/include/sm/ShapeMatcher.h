@@ -126,6 +126,14 @@ struct PreparedSearch {
     std::vector<int> padOf;         // 各层 pad 宽度 (l=0 为 0)
     int L = 0;                      // 实际层数
     float searchThr = 0;            // 本次实际采用的搜索侧阈值 (手动值或按图推导结果)
+    // L0 场窗口化: true = fields[0] 未建全图场, 由 findCoreT 在 level0 阶段按候选
+    // 窗口补齐 (fillFieldWindowsL0)。L>=2 时窗口化 (L0 全图场只被候选窗口消费);
+    // L==1 时顶层即 L0, 必须全图建场。
+    bool l0Windowed = false;
+    // 搜索侧屏蔽区域 (第 0 层, 全图尺寸, 0 = 屏蔽): 仅窗口化模式下供窗口建场在
+    // 窗口内清零 (全模式已在建场时应用)。指针生命周期须覆盖本 ps 上的全部
+    // findPrepared/ICP 调用 (MultiMatcher::match 内满足)。
+    const Image8* dysmShield = nullptr;
     // 搜索区域 (第 0 层, 同搜索图尺寸, 非 0 = 允许 ROI 中心落在该像素); 空 = 不限。
     // 只限制候选位置, 不屏蔽梯度 (区别于屏蔽区域 dysm)
     const Image8* region = nullptr;
@@ -133,8 +141,9 @@ struct PreparedSearch {
 
 // 构建共享搜索缓冲。maxR0 = 参与模板的最大半径 (直径/2), 决定各层 pad;
 // searchThr > 0 = 手动搜索侧梯度清零阈值 (直接建各层场);
-// searchThr <= 0 = 自动: L0 以 thr=0 建场并保留 mag, 由 mag 直方图推导阈值后
-//   统一清零 (免去独立 infer 路径对整图的重复 toFloat/平滑/平方和);
+// searchThr <= 0 = 自动: L0 不建全图场, 由单趟流式 magHistogramL0 按幅值直方图
+//   推导阈值 (与旧 withMag=true 建场内核逐位一致); L0 场由 findCoreT 在 level0
+//   阶段按候选窗口补齐 (fillFieldWindowsL0);
 //   tplMinContrastForAuto = 自动推导的模板侧封顶用最小对比度 (可 0 = 不封顶)。
 // dysm = 搜索侧屏蔽区域 (可空)。实际采用值写入 out.searchThr。
 void prepareSearch(const Image8& searchImg, int levels, double maxR0, float searchThr,
@@ -223,13 +232,20 @@ private:
 
     // 核心匹配流程 (金字塔/梯度场由调用方提供), find/findPrepared 共用。
     // kAbs = 极性"任意" (逐点取 |dot| 评分); 其余极性走 kAbs=false 的原评分内核。
-    // region: 搜索区域 (可空), 见 PreparedSearch::region
-    std::vector<MatchResult> findCore(const std::vector<GradField>& fields,
+    // region: 搜索区域 (可空), 见 PreparedSearch::region。
+    // img0: L0 源图 (窗口化建场用), dysm0 = 搜索侧屏蔽区域 (可空, 窗口内清零)。
+    std::vector<MatchResult> findCore(const Image32f& img0,
+                                      const Image8* dysm0,
+                                      bool l0Windowed, float l0Thr,
+                                      const std::vector<GradField>& fields,
                                       const std::vector<int>& padOf,
                                       const MatcherParams& P,
                                       const Image8* region) const;
     template <bool kAbs>
-    std::vector<MatchResult> findCoreT(const std::vector<GradField>& fields,
+    std::vector<MatchResult> findCoreT(const Image32f& img0,
+                                       const Image8* dysm0,
+                                       bool l0Windowed, float l0Thr,
+                                       const std::vector<GradField>& fields,
                                        const std::vector<int>& padOf,
                                        const MatcherParams& P,
                                        const Image8* region) const;

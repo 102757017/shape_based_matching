@@ -197,8 +197,15 @@ std::vector<ScoredMatch> MultiMatcher::match(const Image8& search, const Image8*
         scene.build(spts, mcd);
         for (ScoredMatch& s : out) {
             const Entry* e = findEntry(s.tplId);
-            // 精化被采纳后位姿变了, 极性判定要在新位姿上重算 (用共享的第 0 层梯度场)
-            if (refineIcpOnScene(scene, e, s, MP) && e) e->sm->evalPolarity(ps.fields[0], s.m);
+            // 精化被采纳后位姿变了, 极性判定要在新位姿上重算 (用共享的第 0 层梯度场);
+            // L0 窗口化模式下位姿可能已移出原候选窗口, 先按新位姿补场再判极性
+            if (refineIcpOnScene(scene, e, s, MP) && e) {
+                if (ps.l0Windowed)
+                    fillFieldWindowL0(ps.pyr[0], ps.searchThr, ps.dysmShield,
+                                      (int)std::lround(s.m.ox), (int)std::lround(s.m.oy),
+                                      (int)std::ceil(e->diameter * 0.5) + 8, ps.fields[0]);
+                e->sm->evalPolarity(ps.fields[0], s.m);
+            }
         }
     }
 

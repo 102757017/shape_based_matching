@@ -75,8 +75,9 @@ static MatcherParams smcTplToParams(const SmcTplParams* p) {
 }
 
 static MultiMatchParams smcMatchToParams(const SmcMatchParams* p) {
+    static const bool kProfMatch = std::getenv("SM_PROF_MATCH") != nullptr;
     MultiMatchParams mp;
-    if (!p) return mp;
+    if (!p) { mp.verbose = kProfMatch; return mp; }
     mp.minScore = p->min_score;
     mp.maxMatches = p->max_matches > 0 ? p->max_matches : 1;
     mp.maxOverlap = p->max_overlap > 0 ? p->max_overlap : 0.25;
@@ -87,6 +88,7 @@ static MultiMatchParams smcMatchToParams(const SmcMatchParams* p) {
     mp.verifyNCC = p->verify_ncc != 0;
     mp.dysmAsRegion = p->dysm_as_region != 0;
     mp.searchMinContrast = p->search_min_contrast;   // v3: 0 = 自动按搜索图推导
+    mp.verbose = kProfMatch;   // SM_PROF_MATCH=1 时打印各阶段耗时 (与 SM_PROF_PREP 同模式)
     return mp;
 }
 

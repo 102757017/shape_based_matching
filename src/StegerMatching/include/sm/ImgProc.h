@@ -53,6 +53,29 @@ void gradientField(const Image32f& img, float minContrast, GradField& out, bool 
 // gradientField() + padField() 但省一次整图拷贝 (内容语义完全一致)
 void gradientFieldPadded(const Image32f& img, float minContrast, int pad, GradField& out);
 
+// L0 幅值直方图 (自动搜索阈值推导专用): 直方图与 gradientField(img, 0, out, true,
+// &hist) 逐位一致 (同一 gauss5H/sobel 内核、同一 sqrt 与分箱), 但不写 dx/dy/mag
+// 数组。单趟流式: 各线程用 3 行环形缓冲先 gauss 再 sobel+hist, 平滑行不出线程
+// (缓存驻留), 免全图平滑中间缓冲的 DRAM 写+回读 (~20MB/帧)。
+void magHistogramL0(const Image32f& img, std::vector<uint32_t>& hist);
+
+// 在 f0 (全尺寸缓冲, 允许含旧帧数据) 中为 n 个候选中心 cxy[2i]=(x,y) 各填充半径
+// winR 的 L0 窗口梯度场: 窗口内与 gradientField(img0, thr, f0, false) 逐位一致。
+// 实现按"行并集"组织: 并集行 ±1 先并行 gauss5H, 再并行对每个并集行做整行 sobel
+// (同一内核), 按行桶把各窗口的列段拷入 —— 重叠窗口不重复算。
+// 窗口外不触碰 (旧值残留无害: 消费层只在候选窗口 ±r0max 内采样)。dysm 非空
+// (全图尺寸) 时窗口内 dysm==0 的像素 dx/dy 清零 (与 applyDysmToFields 在 L0
+// 的语义一致)。
+void fillFieldWindowsL0(const Image32f& img0, float thr, const Image8* dysm,
+                        const int* cxy, int n, int winR, GradField& f0);
+
+// 单候选便捷封装 (等价 fillFieldWindowsL0 n=1)
+inline void fillFieldWindowL0(const Image32f& img0, float thr, const Image8* dysm,
+                              int cx, int cy, int winR, GradField& f0) {
+    const int cxy[2] = {cx, cy};
+    fillFieldWindowsL0(img0, thr, dysm, cxy, 1, winR, f0);
+}
+
 // ---------------- 边缘 (Canny 风格) ----------------
 // 非极大值抑制 + 最短边缘段过滤, 返回边缘点及其单位梯度方向
 // (对应 Steger 形状匹配的模型特征提取: 模板点 = NMS 后 |g|>=minContrast 的边缘点)
