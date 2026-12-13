@@ -5,7 +5,7 @@
 背景: 旧界面经 sbm_* 兼容层训练后总是用"重新加载的模板"替换刚训练的模板, 而重载会丢步长,
 导致"训练成功, 但用原图自匹配匹配不到任何对象"。本测试把这条路径固化为回归用例。
 
-覆盖 (数据: src/ShapeMatchingCpp/data/model.bmp + data/test/):
+覆盖 (数据: src/StegerMatching/data/model.bmp + data/test/):
   1. 训练页默认值 = 内核默认值; 「自动 / 不搜索旋转 / 缩放开关」联动
   2. 训练: 训练即登记 (模板直接进句柄, 不再二次加载), 落盘, 模板信息卡片
   3. 用训练原图当测试图自匹配能命中 (回归)
@@ -51,10 +51,10 @@ def check(cond, msg):
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sm_dir = os.path.join(root, "src", "ShapeMatchingCpp")
+    sm_dir = os.path.join(root, "src", "StegerMatching")
     tpl_path = os.path.join(sm_dir, "data", "model.bmp")
     scene_path = os.path.join(sm_dir, "data", "test", "20261210200315.bmp")
-    save_dir = os.path.join(root, "results", "bench", "shape_matching_cpp", "smc_tpl_ui")
+    save_dir = os.path.join(root, "results", "bench", "steger_matching", "smc_tpl_ui")
     shutil.rmtree(save_dir, ignore_errors=True)
     roi = (99, 157, 521, 267)   # 基准 ROI (真值: center≈(396,271) ang≈0.36° scale≈0.962)
 

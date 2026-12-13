@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """ShapeMatcher 原生门面 (smc_* C ABI v2) 契约测试 —— sm_ui.py 经此门面调用内核。
 
-用真实数据 (src/ShapeMatchingCpp/data/model.bmp + data/test/) 验证:
+用真实数据 (src/StegerMatching/data/model.bmp + data/test/) 验证:
 
   1. 参数归属: 位姿范围与极性只在训练参数; 匹配参数只有搜索行为参数,
      已移除的匹配参数 (angle_start / use_scale / threads ...) 传入即报错
@@ -16,7 +16,7 @@
   8. 参数校验 / 同名重训 = 替换 / remove / clear
 
 运行: 在项目根目录 python python/tests/test_sm_native_contract.py
-训练产物落在 results/bench/shape_matching_cpp/smc_tpl_py (git 忽略)。
+训练产物落在 results/bench/steger_matching/smc_tpl_py (git 忽略)。
 """
 import json
 import os
@@ -61,10 +61,10 @@ def pose(results):
 
 def main():
     root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    sm_dir = os.path.join(root, "src", "ShapeMatchingCpp")
+    sm_dir = os.path.join(root, "src", "StegerMatching")
     tpl = load_bgr(os.path.join(sm_dir, "data", "model.bmp"))
     scene = load_bgr(os.path.join(sm_dir, "data", "test", "20261210200315.bmp"))
-    save_dir = os.path.join(root, "results", "bench", "shape_matching_cpp", "smc_tpl_py")
+    save_dir = os.path.join(root, "results", "bench", "steger_matching", "smc_tpl_py")
     shutil.rmtree(save_dir, ignore_errors=True)
     print(f"template {tpl.shape} | scene {scene.shape}")
     roi = (99, 157, 521, 267)   # 基准 ROI (真值: center≈(396,271) ang≈0.36° scale≈0.962)
@@ -100,7 +100,7 @@ def main():
     buf = sm_matcher.C.create_string_buffer(64)
     sm_matcher._lib.smc_version(buf, 64)
     ver = buf.value.decode("ascii")
-    check(f"shape_match_c {sm_matcher.SMC_API_VERSION}." in ver, f"版本串 {ver} 与门面 API v{sm_matcher.SMC_API_VERSION} 一致")
+    check(f"steger_match_c {sm_matcher.SMC_API_VERSION}." in ver, f"版本串 {ver} 与门面 API v{sm_matcher.SMC_API_VERSION} 一致")
     r = m.train(tpl, roi, "零件A")
     info = r['info']
     print("    info:", {k: (round(v, 4) if isinstance(v, float) else v) for k, v in info.items()})
@@ -357,15 +357,25 @@ def main():
 
     # ---------- 8. 旧版门面模板导入 ----------
     print("\n[8] 旧版门面模板导入")
-    from sm_matcher import Matcher
     legacy_dir = os.path.join(save_dir, "legacy")
     shutil.rmtree(legacy_dir, ignore_errors=True)
-    lm = Matcher()
-    lr = lm.train(tpl, roi, "旧模板", {"pyramid_levels": [4, 8], "feature_num": 128, "weak_thresh": 30.0,
-                                   "strong_thresh": 60.0, "angle_start": -180.0, "angle_extent": 360.0,
-                                   "angle_step": 15.0, "scale_start": 0.9, "scale_end": 1.1,
-                                   "scale_step": 0.05}, legacy_dir)
-    cid = m.load(lr['yaml_path'])
+    os.makedirs(legacy_dir, exist_ok=True)
+    # 直接构造旧版门面的落盘产物 (.info.json + .jpg), 不再依赖已移除的 sbm_* 门面
+    x0, y0, rw, rh = roi
+    crop = cv2.cvtColor(tpl[y0:y0 + rh, x0:x0 + rw], cv2.COLOR_BGR2GRAY)
+    stem = os.path.join(legacy_dir, "旧模板")
+    with open(stem + ".info.json", "w", encoding="utf-8") as f:
+        json.dump({
+            "class_id": "旧模板",
+            "training_params": {"feature_num": 128, "weak_thresh": 30.0, "strong_thresh": 60.0},
+            "sm_angle_range": [-180.0, 360.0],
+            "sm_scale_range": [0.9, 1.1],
+        }, f, ensure_ascii=False)
+    ok, buf = cv2.imencode(".png", crop)
+    assert ok
+    with open(stem + ".jpg", "wb") as f:   # 旧版门面用 .jpg 扩展名写 PNG 内容
+        f.write(buf.tobytes())
+    cid = m.load(stem + ".info.json")
     li = m.get_template_info(cid)
     lres = m.match(scene, class_ids_to_match=[cid], max_matches=1)
     print("    legacy import:", pose(lres), {k: li[k] for k in ('levels', 'min_contrast', 'points_l0')})

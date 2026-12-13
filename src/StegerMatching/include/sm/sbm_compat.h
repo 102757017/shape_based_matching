@@ -7,7 +7,7 @@
  *   https://github.com/102757017/shape_based_matching (icp_refined)
  *   bindings/c_api/matcher_c.h  保持一致 (BSD-2-Clause)。
  * 原本链接 sbm C ABI 的调用方 (C/C++/C# P/Invoke/Rust) 只需把头文件换成
- * 本文件、动态库换成 libshape_match.so 即可编译链接 (椭圆检测 API 除外,
+ * 本文件、动态库换成 libsteger_match.so 即可编译链接 (椭圆检测 API 除外,
  * 见下方"未对齐项")。
  *
  * 内核: C. Steger 形状匹配 (本库自研零依赖实现), 对应海康 VisionMaster

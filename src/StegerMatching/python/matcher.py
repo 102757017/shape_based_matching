@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
 """shape_based_matching (icp_refined) 旧版 Matcher 接口的兼容层。
 
-本文件是 ui.py 与 ShapeMatchingCpp 内核之间的"瘦门面":
+本文件是 ui.py 与 StegerMatching 内核之间的"瘦门面":
   - ui.py 零修改 (from matcher import Matcher, repair_mojibake, safe_file_name)
-  - 底层通过 ctypes 调用 libshape_match.so 的 sbm_* C ABI
+  - 底层通过 ctypes 调用 libsteger_match.so 的 sbm_* C ABI
     (与 icp_refined bindings/c_api/matcher_c.h 对齐的接口子集)
 
 与上游行为对齐的要点:
@@ -18,7 +18,7 @@
   - estimate_thresholds: 输出口径一致 (weak/strong/ok/note/features_image/...),
     候选搜索用本库 VM 式自动参数 (梯度分位撒点 + 退化自匹配), 非逐候选全扫描
 
-运行前: 先构建 build/libshape_match.so (见项目 README)。
+运行前: 先构建 build/libsteger_match.so (见项目 README)。
 """
 import ctypes as C
 import logging
@@ -33,9 +33,9 @@ import numpy as np
 _project_root = Path(__file__).resolve().parent.parent
 
 _LIB_CANDIDATES = [
-    _project_root / "build" / "libshape_match.so",
-    _project_root / "build" / "libshape_match.dylib",
-    _project_root / "build" / "shape_match.dll",
+    _project_root / "build" / "libsteger_match.so",
+    _project_root / "build" / "libsteger_match.dylib",
+    _project_root / "build" / "steger_match.dll",
     Path(os.environ.get("SBM_COMPAT_LIB", "")) if os.environ.get("SBM_COMPAT_LIB") else None,
 ]
 _lib = None
@@ -45,7 +45,7 @@ for _cand in _LIB_CANDIDATES:
         break
 if _lib is None:
     raise ImportError(
-        "找不到 libshape_match.so, 请先构建 (见项目 README), "
+        "找不到 libsteger_match.so, 请先构建 (见项目 README), "
         "或用 SBM_COMPAT_LIB 环境变量指定路径")
 
 SBM_MAX_PYRAMID_LEVELS = 8

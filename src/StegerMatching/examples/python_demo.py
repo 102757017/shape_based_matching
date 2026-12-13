@@ -16,10 +16,10 @@ import time
 _DEMO_DIR = os.path.dirname(os.path.abspath(__file__))
 # 仓库内构建产物在 build/bin, 独立构建时在模块自己的 build/ 下
 _LIB_CANDIDATES = [
-    os.path.join(_DEMO_DIR, "..", "..", "..", "build", "bin", "shape_match.dll"),
-    os.path.join(_DEMO_DIR, "..", "..", "..", "build", "bin", "libshape_match.so"),
-    os.path.join(_DEMO_DIR, "..", "build", "shape_match.dll"),
-    os.path.join(_DEMO_DIR, "..", "build", "libshape_match.so"),
+    os.path.join(_DEMO_DIR, "..", "..", "..", "build", "bin", "steger_match.dll"),
+    os.path.join(_DEMO_DIR, "..", "..", "..", "build", "bin", "libsteger_match.so"),
+    os.path.join(_DEMO_DIR, "..", "build", "steger_match.dll"),
+    os.path.join(_DEMO_DIR, "..", "build", "libsteger_match.so"),
 ]
 LIB = next((p for p in _LIB_CANDIDATES if os.path.exists(p)), _LIB_CANDIDATES[-1])
 

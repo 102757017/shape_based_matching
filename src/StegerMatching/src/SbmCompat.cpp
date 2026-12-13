@@ -408,7 +408,7 @@ bool yamlNumber(const std::string& text, const std::string& key, double& out) {
 void writeYamlTemplate(std::ostream& os, const std::string& classId, const std::string& imgFile,
                        int imgW, int imgH, const Rect& roi, const sbm_train_params_t& p) {
     os << "%YAML 1.2\n---\n";
-    os << "format: \"shape_match_cpp_sbmc_v1\"\n";
+    os << "format: \"shape_match_cpp_sbmc_v1\"\n";   // 历史落盘格式标识, 改名不改契约
     os << "class_id: \"" << jsonEscape(classId) << "\"\n";
     os << "template_image: \"" << jsonEscape(imgFile) << "\"\n";
     os << "image_w: " << imgW << "\n";
@@ -427,7 +427,7 @@ void writeYamlTemplate(std::ostream& os, const std::string& classId, const std::
     os << "  scale_start: " << p.scale_start << "\n";
     os << "  scale_end: " << p.scale_end << "\n";
     os << "  scale_step: " << p.scale_step << "\n";
-    os << "note: \"由 ShapeMatchingCpp 生成; 模板特征以参数+模板图重训恢复, 与上游 line2Dup yaml 不互换\"\n";
+    os << "note: \"由 StegerMatching 生成; 模板特征以参数+模板图重训恢复, 与上游 line2Dup yaml 不互换\"\n";
 }
 
 // ---------------- 位姿 / 重叠 ----------------
@@ -797,7 +797,7 @@ SBM_API int sbm_train(void* handle, const sbm_image_t* image, const int roi[4],
             }
             js << "],\n";
             js << "    \"original_w\": " << r.w << ",\n    \"original_h\": " << r.h << ",\n";
-            js << "    \"padding\": 0,\n    \"engine\": \"shape_match_cpp\"\n}\n";
+            js << "    \"padding\": 0,\n    \"engine\": \"shape_match_cpp\"\n}\n";   // 历史字段值, 保持旧模板可导入
             std::ofstream jf(fs::u8path(c->infoPath), std::ios::binary);
             if (!jf) { h->fail("cannot write info.json"); return -1; }
             std::string jsStr = js.str();

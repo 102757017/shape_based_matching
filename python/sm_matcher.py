@@ -1,30 +1,25 @@
 # -*- coding: utf-8 -*-
-"""ShapeMatchingCpp（连续梯度形状匹配）的 Python ctypes 门面。
+"""StegerMatching（连续梯度形状匹配）的 Python ctypes 原生门面。
 
-本模块包含两个门面, 对应同一颗 shape_match.dll 导出的两套 C ABI:
+本模块只保留一个门面: ShapeMatcher —— 本库原生门面 (smc_*, 见 include/sm/ShapeMatchC.h),
+sm_ui.py 使用。参数与内核语义一一对应, 不做任何上游换算:
+  - 训练参数 (模板属性)  <-> SmcTplParams : 金字塔层数 / 角度范围与步长 / 缩放范围与步长 /
+    极性 (相同·任意·相反) / 最小对比度 / 最短边缘段 / 特征点数 / 匹配模式 / 鲁棒自检
+  - 匹配参数 (搜索行为)  <-> SmcMatchParams: 最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC /
+    搜索侧最小对比度 (0 = 自动按当前搜索图推导, ADR-0003)
+  - 位姿搜索范围与极性只在训练参数里指定; 线程数固定取硬件逻辑核数
+  - 所有 "0 / None" 一律表示自动 (由内核按模板推导)
+  - 图像可直接传 (h,w,3) BGR: 经 smc_*_ex 在 C++ 内部转灰度, 与 Python 侧旧口径逐位一致,
+    省掉 Python float64 全图临时数组 (752×480 实测端到端 ~26.6ms -> ~14.1ms)
+train() 落盘 <base>.tpl.json + <base>.tpl.png [+ <base>.tpl.mask.png], load() 据此确定性重训;
+也能导入旧版门面训练出的 <base>.yaml / <base>.info.json。
 
-1. ShapeMatcher —— 本库原生门面 (smc_*, 见 include/sm/ShapeMatchC.h), sm_ui.py 使用。
-   参数与内核语义一一对应, 不做任何上游换算:
-     - 训练参数 (模板属性)  <-> SmcTplParams : 金字塔层数 / 角度范围与步长 / 缩放范围与步长 /
-       极性 (相同·任意·相反) / 最小对比度 / 最短边缘段 / 特征点数 / 匹配模式 / 鲁棒自检
-     - 匹配参数 (搜索行为)  <-> SmcMatchParams: 最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC /
-       搜索侧最小对比度 (0 = 自动按当前搜索图推导, ADR-0003)
-     - 位姿搜索范围与极性只在训练参数里指定; 线程数固定取硬件逻辑核数
-     - 所有 "0 / None" 一律表示自动 (由内核按模板推导)
-   train() 落盘 <base>.tpl.json + <base>.tpl.png [+ <base>.tpl.mask.png], load() 据此确定性重训;
-   也能导入旧版门面训练出的 <base>.yaml / <base>.info.json。
-
-2. Matcher —— 旧版 Matcher 接口兼容门面 (sbm_*, 与 shape_based_matching (icp_refined)
-   bindings/c_api/matcher_c.h 对齐的接口子集), 供沿用上游调用方式的代码使用。
-
-运行前: 先构建 build/bin/shape_match.dll 或 build/bin/libshape_match.so (见 README)。
+运行前: 先构建 build/bin/steger_match.dll 或 build/bin/libsteger_match.so (见 README)。
 """
 import ctypes as C
 import json
-import logging
 import os
 import re
-import sys
 from pathlib import Path
 
 import numpy as np
@@ -39,14 +34,14 @@ def _env_path(name):
 
 
 _LIB_CANDIDATES = [
-    _env_path("SBM_SHAPE_MATCH_DLL"),
+    _env_path("STEGER_MATCH_DLL"),
     _env_path("SBM_COMPAT_LIB"),
-    _project_root / "build" / "bin" / "shape_match.dll",
-    _project_root / "build" / "bin" / "libshape_match.so",
-    _project_root / "build" / "bin" / "libshape_match.dylib",
-    _project_root / "build" / "shape_match.dll",
-    _project_root / "build" / "libshape_match.so",
-    _project_root / "build" / "libshape_match.dylib",
+    _project_root / "build" / "bin" / "steger_match.dll",
+    _project_root / "build" / "bin" / "libsteger_match.so",
+    _project_root / "build" / "bin" / "libsteger_match.dylib",
+    _project_root / "build" / "steger_match.dll",
+    _project_root / "build" / "libsteger_match.so",
+    _project_root / "build" / "libsteger_match.dylib",
 ]
 _lib = None
 for _cand in _LIB_CANDIDATES:
@@ -55,122 +50,8 @@ for _cand in _LIB_CANDIDATES:
         break
 if _lib is None:
     raise ImportError(
-        "找不到 shape_match 动态库, 请先构建 (见 README), "
-        "或用 SBM_SHAPE_MATCH_DLL 环境变量指定路径")
-
-SBM_MAX_PYRAMID_LEVELS = 8
-
-
-# ---------------- ctypes 结构 (与 include/sm/sbm_compat.h 一致) ----------------
-class SbmImageT(C.Structure):
-    _fields_ = [("data", C.POINTER(C.c_ubyte)),
-                ("width", C.c_int), ("height", C.c_int),
-                ("channels", C.c_int), ("step", C.c_int)]
-
-
-class SbmTrainParamsT(C.Structure):
-    _fields_ = [("feature_num", C.c_int),
-                ("pyramid_level_count", C.c_int),
-                ("pyramid_levels", C.c_int * SBM_MAX_PYRAMID_LEVELS),
-                ("weak_thresh", C.c_double), ("strong_thresh", C.c_double),
-                ("angle_start", C.c_double), ("angle_extent", C.c_double),
-                ("angle_step", C.c_double),
-                ("scale_start", C.c_double), ("scale_end", C.c_double),
-                ("scale_step", C.c_double)]
-
-
-class SbmExclusionZoneT(C.Structure):
-    _fields_ = [("type", C.c_char_p),
-                ("x", C.c_int), ("y", C.c_int), ("w", C.c_int), ("h", C.c_int)]
-
-
-class SbmTrainResultT(C.Structure):
-    _fields_ = [("yaml_path", C.c_char_p), ("info_path", C.c_char_p),
-                ("preview_path", C.c_char_p), ("save_dir", C.c_char_p),
-                ("base_name", C.c_char_p), ("template_count", C.c_int),
-                ("features_image", SbmImageT)]
-
-
-class SbmThresholdSearchParamsT(C.Structure):
-    _fields_ = [("feature_num", C.c_int),
-                ("pyramid_level_count", C.c_int),
-                ("pyramid_levels", C.c_int * SBM_MAX_PYRAMID_LEVELS),
-                ("scale_end", C.c_double), ("weak_ratio", C.c_double),
-                ("strong_min", C.c_double), ("strong_max", C.c_double),
-                ("run_self_check", C.c_int)]
-
-
-class SbmThresholdEstimateT(C.Structure):
-    _fields_ = [("weak_thresh", C.c_double), ("strong_thresh", C.c_double),
-                ("ok", C.c_int), ("mask_pixels", C.c_int),
-                ("requested_features", C.c_int), ("candidates", C.c_int),
-                ("features", C.c_int),
-                ("median_gradient", C.c_double), ("p95_gradient", C.c_double),
-                ("robust_score", C.c_double), ("self_score", C.c_double),
-                ("note", C.c_char_p),
-                ("features_image", SbmImageT)]
-
-
-class SbmMatchResultT(C.Structure):
-    _fields_ = [("class_id", C.c_char_p), ("template_id", C.c_int),
-                ("score", C.c_double), ("x", C.c_double), ("y", C.c_double),
-                ("icp_refined", C.c_int), ("box", C.c_double * 8),
-                ("feature_count", C.c_int), ("features", C.POINTER(C.c_double)),
-                ("refined_x", C.c_double), ("refined_y", C.c_double),
-                ("refined_angle", C.c_double),
-                ("fitness", C.c_double), ("overlap", C.c_double),
-                ("grasp_count", C.c_int), ("grasp_points", C.POINTER(C.c_double)),
-                ("angle", C.c_double), ("scale", C.c_double),
-                ("refined_scale", C.c_double)]
-
-
-# ---------------- 函数原型 ----------------
-_lib.sbm_create.restype = C.c_void_p
-_lib.sbm_create.argtypes = []
-_lib.sbm_destroy.restype = None
-_lib.sbm_destroy.argtypes = [C.c_void_p]
-_lib.sbm_clear.restype = None
-_lib.sbm_clear.argtypes = [C.c_void_p]
-_lib.sbm_train_params_init.restype = None
-_lib.sbm_train_params_init.argtypes = [C.POINTER(SbmTrainParamsT)]
-_lib.sbm_train.restype = C.c_int
-_lib.sbm_train.argtypes = [C.c_void_p, C.POINTER(SbmImageT), C.POINTER(C.c_int),
-                           C.c_char_p, C.POINTER(SbmTrainParamsT), C.c_char_p,
-                           C.POINTER(SbmExclusionZoneT), C.c_int,
-                           C.POINTER(SbmImageT), C.POINTER(SbmImageT),
-                           C.POINTER(SbmTrainResultT)]
-_lib.sbm_add_template_class.restype = C.c_char_p
-_lib.sbm_add_template_class.argtypes = [C.c_void_p, C.c_char_p,
-                                        C.POINTER(SbmTrainParamsT),
-                                        C.POINTER(SbmTrainParamsT)]
-_lib.sbm_loaded_class_count.restype = C.c_int
-_lib.sbm_loaded_class_count.argtypes = [C.c_void_p]
-_lib.sbm_loaded_class_id.restype = C.c_char_p
-_lib.sbm_loaded_class_id.argtypes = [C.c_void_p, C.c_int]
-_lib.sbm_base_features.restype = C.c_int
-_lib.sbm_base_features.argtypes = [C.c_void_p, C.c_char_p,
-                                   C.POINTER(C.c_double), C.c_int]
-_lib.sbm_threshold_search_params_init.restype = None
-_lib.sbm_threshold_search_params_init.argtypes = [C.POINTER(SbmThresholdSearchParamsT)]
-_lib.sbm_estimate_thresholds.restype = C.c_int
-_lib.sbm_estimate_thresholds.argtypes = [C.c_void_p, C.POINTER(SbmImageT),
-                                         C.POINTER(C.c_int),
-                                         C.POINTER(SbmThresholdSearchParamsT),
-                                         C.POINTER(SbmExclusionZoneT), C.c_int,
-                                         C.POINTER(SbmImageT), C.POINTER(SbmImageT),
-                                         C.POINTER(SbmThresholdEstimateT)]
-_lib.sbm_set_grasp_points.restype = C.c_int
-_lib.sbm_set_grasp_points.argtypes = [C.c_void_p, C.c_char_p,
-                                      C.POINTER(C.c_double), C.c_int]
-_lib.sbm_match.restype = C.c_int
-_lib.sbm_match.argtypes = [C.c_void_p, C.POINTER(SbmImageT), C.c_double,
-                           C.POINTER(C.c_char_p), C.c_int,
-                           C.c_int, C.c_double, C.c_int, C.c_double, C.c_int,
-                           C.c_double, C.POINTER(SbmImageT), C.c_int]
-_lib.sbm_match_result.restype = C.c_int
-_lib.sbm_match_result.argtypes = [C.c_void_p, C.c_int, C.POINTER(SbmMatchResultT)]
-_lib.sbm_last_error.restype = C.c_char_p
-_lib.sbm_last_error.argtypes = [C.c_void_p]
+        "找不到 steger_match 动态库, 请先构建 (见 README), "
+        "或用 STEGER_MATCH_DLL 环境变量指定路径")
 
 
 # ---------------- 工具 (与上游 matcher.py 同名, ui.py 直接 import) ----------------
@@ -201,304 +82,6 @@ def safe_file_name(name: str, default: str = 'template') -> str:
     cleaned = repair_mojibake(str(name).strip())
     cleaned = re.sub(r'[\\/:*?"<>|\x00-\x1f]', '_', cleaned).strip().strip('.')
     return cleaned or default
-
-
-# ---------------- numpy <-> sbm_image_t ----------------
-
-def _make_image(arr):
-    """numpy (h,w) 灰度或 (h,w,3) BGR -> (SbmImageT, 持有引用防 GC)"""
-    if arr is None:
-        return None, None
-    a = np.ascontiguousarray(arr)
-    if a.dtype != np.uint8:
-        a = a.astype(np.uint8)
-    h, w = a.shape[:2]
-    if a.ndim == 2:
-        ch, step = 1, w
-    elif a.ndim == 3 and a.shape[2] == 3:
-        ch, step = 3, w * 3
-    else:
-        raise ValueError("图像必须是 (h,w) 灰度或 (h,w,3) BGR")
-    ptr = a.ctypes.data_as(C.POINTER(C.c_ubyte))
-    img = SbmImageT(data=ptr, width=w, height=h, channels=ch, step=step)
-    return img, a   # a 必须被调用方持有, 否则指针悬空
-
-
-def _image_to_numpy(view):
-    """库内 BGR 图 (sbm_image_t) -> numpy (h,w,3) BGR (cv2 口径, 拷贝独立数组)"""
-    h, w, ch = view.height, view.width, view.channels
-    n = h * w * ch
-    buf = (C.c_ubyte * n)()
-    C.memmove(buf, view.data, n)
-    a = np.frombuffer(buf, dtype=np.uint8, count=n).reshape(h, w, ch)
-    return a.copy()
-
-
-def _last_error(handle):
-    msg = _lib.sbm_last_error(handle)
-    return msg.decode("utf-8", "replace") if msg else ""
-
-
-class Matcher:
-    """内部核心匹配引擎的薄壳 (签名与上游 matcher.Matcher 一致, ui.py 零修改)。"""
-
-    def __init__(self):
-        self._h = _lib.sbm_create()
-        if not self._h:
-            raise RuntimeError("sbm_create 失败")
-
-    def clear(self):
-        """清空所有已加载的模板。"""
-        _lib.sbm_clear(C.c_void_p(self._h))
-        logging.info("Matcher已清空。")
-
-    def train(self, train_image, roi_rect_tuple, class_id, train_params,
-              save_dir=".", exclusion_zones=None, positive_mask=None, negative_mask=None):
-        """训练并保存单个模板。所有产物写到 save_dir, 文件名前缀为类别名。
-
-        :param roi_rect_tuple: (x, y, w, h)
-        :param save_dir: 模板保存目录, 支持中文路径
-        :param exclusion_zones: 排除区域字典列表,
-            每项形如 {'type': 'exclude_rect'/'exclude_ellipse', 'rect': [x, y, w, h]}
-        :param positive_mask: ROI 尺寸 (h,w) uint8 掩码或 None。非0处才参与特征提取
-        :param negative_mask: ROI 尺寸 (h,w) uint8 掩码或 None。非0处排除
-        """
-        img_view, img_ref = _make_image(train_image)
-        x, y, w, h = [int(v) for v in roi_rect_tuple]
-        roi = (C.c_int * 4)(x, y, w, h)
-
-        params = SbmTrainParamsT()
-        _lib.sbm_train_params_init(C.byref(params))
-        tp = dict(train_params or {})
-        params.feature_num = int(tp.get('feature_num') or 0)
-        levels = list(tp.get('pyramid_levels') or [])
-        params.pyramid_level_count = min(len(levels), SBM_MAX_PYRAMID_LEVELS)
-        for i, lv in enumerate(levels[:SBM_MAX_PYRAMID_LEVELS]):
-            params.pyramid_levels[i] = int(lv)
-        params.weak_thresh = float(tp.get('weak_thresh') or 0)
-        params.strong_thresh = float(tp.get('strong_thresh') or 0)
-        params.angle_start = float(tp.get('angle_start') or 0)
-        params.angle_extent = float(tp.get('angle_extent') or 0)
-        params.angle_step = float(tp.get('angle_step') or 0)
-        params.scale_start = float(tp.get('scale_start') or 0)
-        params.scale_end = float(tp.get('scale_end') or 0)
-        params.scale_step = float(tp.get('scale_step') or 0)
-
-        zones = []
-        zone_refs = []
-        for z in (exclusion_zones or []):
-            zt = str(z.get('type', 'exclude_rect')).encode('utf-8')
-            zx, zy, zw, zh = z.get('rect', z.get('ellipse', [0, 0, 0, 0]))
-            zone_refs.append(zt)   # 保活
-            zones.append(SbmExclusionZoneT(type=zt, x=int(zx), y=int(zy),
-                                           w=int(zw), h=int(zh)))
-        zone_arr = (SbmExclusionZoneT * len(zones))(*zones) if zones else None
-
-        pm_view, pm_ref = _make_image(positive_mask) if positive_mask is not None else (None, None)
-        nm_view, nm_ref = _make_image(negative_mask) if negative_mask is not None else (None, None)
-
-        result = SbmTrainResultT()
-        rc = _lib.sbm_train(C.c_void_p(self._h), C.byref(img_view) if img_view else None, roi,
-                            str(class_id).encode('utf-8'), C.byref(params),
-                            str(save_dir).encode('utf-8'),
-                            zone_arr, len(zones),
-                            C.byref(pm_view) if pm_view else None,
-                            C.byref(nm_view) if nm_view else None,
-                            C.byref(result))
-        if rc != 0:
-            raise RuntimeError(f"训练失败: {_last_error(self._h)}")
-
-        return {
-            'yaml_path': result.yaml_path.decode('utf-8', 'replace'),
-            'info_path': result.info_path.decode('utf-8', 'replace'),
-            'preview_path': (result.preview_path.decode('utf-8', 'replace')
-                             if result.preview_path else None),
-            'save_dir': result.save_dir.decode('utf-8', 'replace'),
-            'base_name': result.base_name.decode('utf-8', 'replace'),
-            'template_count': result.template_count,
-            'features_image': _image_to_numpy(result.features_image),
-        }
-
-    def add_template_class(self, yaml_path, override_params=None):
-        """加载模板类别。yaml_path 可传 xxx.yaml / xxx.info.json / xxx.json。
-        返回 (class_id, 最终使用的参数字典)。"""
-        override = None
-        ov = dict(override_params or {})
-        if ov:
-            override = SbmTrainParamsT()
-            _lib.sbm_train_params_init(C.byref(override))
-            if ov.get('feature_num'):
-                override.feature_num = int(ov['feature_num'])
-            levels = list(ov.get('pyramid_levels') or [])
-            if levels:
-                override.pyramid_level_count = min(len(levels), SBM_MAX_PYRAMID_LEVELS)
-                for i, lv in enumerate(levels[:SBM_MAX_PYRAMID_LEVELS]):
-                    override.pyramid_levels[i] = int(lv)
-            if ov.get('weak_thresh'):
-                override.weak_thresh = float(ov['weak_thresh'])
-            if ov.get('strong_thresh'):
-                override.strong_thresh = float(ov['strong_thresh'])
-
-        final = SbmTrainParamsT()
-        cid = _lib.sbm_add_template_class(C.c_void_p(self._h),
-                                          str(yaml_path).encode('utf-8'),
-                                          C.byref(override) if override else None,
-                                          C.byref(final))
-        if not cid:
-            raise RuntimeError(f"加载模板失败: {_last_error(self._h)}")
-        params = {
-            'feature_num': final.feature_num,
-            'pyramid_levels': [final.pyramid_levels[i] for i in range(final.pyramid_level_count)],
-            'weak_thresh': final.weak_thresh,
-            'strong_thresh': final.strong_thresh,
-            'angle_start': final.angle_start, 'angle_extent': final.angle_extent,
-            'angle_step': final.angle_step,
-            'scale_start': final.scale_start, 'scale_end': final.scale_end,
-            'scale_step': final.scale_step,
-        }
-        return cid.decode('utf-8', 'replace'), params
-
-    def get_loaded_class_ids(self):
-        n = _lib.sbm_loaded_class_count(C.c_void_p(self._h))
-        return [_lib.sbm_loaded_class_id(C.c_void_p(self._h), i).decode('utf-8', 'replace')
-                for i in range(max(0, n))]
-
-    def get_base_template_features(self, class_id):
-        """某类别训练时主模板的特征点 (ROI 坐标)。"""
-        cid = str(class_id).encode('utf-8')
-        n = _lib.sbm_base_features(C.c_void_p(self._h), cid, None, 0)
-        if n <= 0:
-            return []
-        buf = (C.c_double * (n * 2))()
-        _lib.sbm_base_features(C.c_void_p(self._h), cid, buf, n)
-        return [[buf[i * 2], buf[i * 2 + 1]] for i in range(n)]
-
-    def estimate_thresholds(self, train_image, roi_rect_tuple, feature_num=None,
-                            positive_mask=None, negative_mask=None, exclusion_zones=None,
-                            scale_end=None, weak_ratio=0.5, robust_margin=10.0,
-                            robust_floor=40.0, run_self_check=True):
-        """自动探测这张训练图(ROI 区域)合适的弱/强阈值 (输出口径与上游一致)。"""
-        img_view, img_ref = _make_image(train_image)
-        x, y, w, h = [int(v) for v in roi_rect_tuple]
-        roi = (C.c_int * 4)(x, y, w, h)
-        sp = SbmThresholdSearchParamsT()
-        _lib.sbm_threshold_search_params_init(C.byref(sp))
-        if feature_num:
-            sp.feature_num = int(feature_num)
-        if scale_end:
-            sp.scale_end = float(scale_end)
-        if weak_ratio:
-            sp.weak_ratio = float(weak_ratio)
-        sp.run_self_check = 1 if run_self_check else 0
-
-        zones = []
-        zone_refs = []
-        for z in (exclusion_zones or []):
-            zt = str(z.get('type', 'exclude_rect')).encode('utf-8')
-            zx, zy, zw, zh = z.get('rect', z.get('ellipse', [0, 0, 0, 0]))
-            zone_refs.append(zt)
-            zones.append(SbmExclusionZoneT(type=zt, x=int(zx), y=int(zy),
-                                           w=int(zw), h=int(zh)))
-        zone_arr = (SbmExclusionZoneT * len(zones))(*zones) if zones else None
-        pm_view, pm_ref = _make_image(positive_mask) if positive_mask is not None else (None, None)
-        nm_view, nm_ref = _make_image(negative_mask) if negative_mask is not None else (None, None)
-
-        out = SbmThresholdEstimateT()
-        rc = _lib.sbm_estimate_thresholds(C.c_void_p(self._h),
-                                          C.byref(img_view) if img_view else None, roi,
-                                          C.byref(sp), zone_arr, len(zones),
-                                          C.byref(pm_view) if pm_view else None,
-                                          C.byref(nm_view) if nm_view else None,
-                                          C.byref(out))
-        if rc != 0:
-            raise RuntimeError(f"阈值探测失败: {_last_error(self._h)}")
-        return {
-            'weak_thresh': out.weak_thresh,
-            'strong_thresh': out.strong_thresh,
-            'ok': bool(out.ok),
-            'mask_pixels': out.mask_pixels,
-            'requested_features': out.requested_features,
-            'candidates': out.candidates,
-            'features': out.features,
-            'median_gradient': out.median_gradient,
-            'p95_gradient': out.p95_gradient,
-            'robust_score': out.robust_score,
-            'self_score': out.self_score,
-            'note': out.note.decode('utf-8', 'replace') if out.note else "",
-            'features_image': _image_to_numpy(out.features_image),
-        }
-
-    def match(self, image, score_threshold, class_ids_to_match=None,
-              use_nms=True, nms_threshold=0.5, grasp_points_config=None,
-              max_matches=0, min_fitness=0.0,
-              use_refine=True, max_overlap=1.0,
-              masks=None, fill_overlap=True):
-        """执行模板匹配，返回包含精确外框和特征点的结果列表 (字段与上游一致)。"""
-        img_view, img_ref = _make_image(image)
-
-        ids = list(class_ids_to_match) if class_ids_to_match else None
-        id_arr = None
-        id_refs = []
-        if ids:
-            arr = (C.c_char_p * len(ids))()
-            for i, cid in enumerate(ids):
-                b = str(cid).encode('utf-8')
-                id_refs.append(b)
-                arr[i] = b
-            id_arr = arr
-
-        # 抓取点配置 (必须在 match 前设置)
-        for cid, pts in (grasp_points_config or {}).items():
-            flat = []
-            for p in pts:
-                flat.extend([float(p[0]), float(p[1])])
-            parr = (C.c_double * len(flat))(*flat)
-            _lib.sbm_set_grasp_points(C.c_void_p(self._h), str(cid).encode('utf-8'),
-                                      parr, len(pts))
-
-        m_view, m_ref = _make_image(masks) if masks is not None else (None, None)
-
-        n = _lib.sbm_match(C.c_void_p(self._h),
-                           C.byref(img_view) if img_view else None,
-                           float(score_threshold),
-                           id_arr, len(ids) if ids else 0,
-                           1 if use_nms else 0, float(nms_threshold),
-                           int(max_matches), float(min_fitness),
-                           1 if use_refine else 0, float(max_overlap),
-                           C.byref(m_view) if m_view else None,
-                           1 if fill_overlap else 0)
-        if n < 0:
-            raise RuntimeError(f"匹配失败: {_last_error(self._h)}")
-
-        results = []
-        for i in range(n):
-            mr = SbmMatchResultT()
-            if _lib.sbm_match_result(C.c_void_p(self._h), i, C.byref(mr)) != 0:
-                continue
-            box = [[mr.box[k * 2], mr.box[k * 2 + 1]] for k in range(4)]
-            feats = [[mr.features[k * 2], mr.features[k * 2 + 1]]
-                     for k in range(mr.feature_count)] if mr.features else []
-            grasp = [[mr.grasp_points[k * 2], mr.grasp_points[k * 2 + 1]]
-                     for k in range(mr.grasp_count)] if mr.grasp_points else []
-            gp = grasp[0] if grasp else [mr.refined_x, mr.refined_y]
-            results.append({
-                'class_id': mr.class_id.decode('utf-8', 'replace') if mr.class_id else "",
-                'template_id': mr.template_id,
-                'score': mr.score,
-                'x': mr.x, 'y': mr.y,
-                'icp_refined': bool(mr.icp_refined),
-                'refined_box_points': box,
-                'matched_features': feats,
-                'refined_x': mr.refined_x, 'refined_y': mr.refined_y,
-                'refined_angle': mr.refined_angle,
-                'angle': mr.angle, 'scale': mr.scale,
-                'refined_scale': mr.refined_scale,
-                'fitness': mr.fitness,
-                'overlap': mr.overlap,
-                'grasp_points': grasp,
-                'grasp_point': gp,
-            })
-        return results
 
 
 # ==============================================================================
@@ -563,8 +146,8 @@ def _resolve_params(given, defaults, what):
 def _as_gray_u8(arr):
     """(h,w) 灰度 / (h,w,3) BGR -> (h,w) uint8 连续数组。
 
-    smc_* 接口只收 8 位灰度图, 所以转灰度在这里做: 权重与取整同旧版门面所在的兼容层
-    (SbmCompat.cpp 的 (R*299+G*587+B*114)/1000 四舍五入), 同一张图走两个门面结果一致。
+    smc_* 接口只收 8 位灰度图, 所以转灰度在这里做: 权重与取整沿用兼容层
+    (SbmCompat.cpp 的 (R*299+G*587+B*114)/1000 四舍五入), 保证与旧版落盘的模板口径一致。
     """
     a = np.ascontiguousarray(arr)
     if a.ndim == 3:
@@ -578,6 +161,26 @@ def _as_gray_u8(arr):
     if a.ndim != 2:
         raise ValueError("图像必须是 (h,w) 灰度或 (h,w,3) BGR")
     return np.ascontiguousarray(a.astype(np.uint8))
+
+
+def _as_image_u8(arr):
+    """(h,w) 灰度 / (h,w,3) BGR -> (连续 uint8 数组, 通道数 1 或 3)。
+
+    不做灰度转换: 3 通道图原样交给 C++ 的 smc_*_ex 内部转灰度, 省掉 Python 侧
+    float64 全图临时数组与多次扫描 (实测 752×480 BGR 从 ~13ms 降到 ~3.4ms),
+    且转换权重/取整与 _as_gray_u8 逐位一致。非 uint8 输入沿用 _as_gray_u8 的
+    旧口径先转灰度 (channels=1), 以免改变既有取整语义。
+    """
+    a = np.ascontiguousarray(arr)
+    if a.dtype != np.uint8:
+        return _as_gray_u8(a), 1
+    if a.ndim == 2:
+        return a, 1
+    if a.ndim == 3 and a.shape[2] == 1:
+        return np.ascontiguousarray(a[..., 0]), 1
+    if a.ndim == 3 and a.shape[2] == 3:
+        return a, 3
+    raise ValueError("图像必须是 (h,w) 灰度或 (h,w,3) BGR")
 
 
 # ---------------- ctypes 结构 (与 include/sm/ShapeMatchC.h 一致) ----------------
@@ -648,8 +251,8 @@ def _smc_bind():
     global _smc_bound
     if _smc_bound:
         return
-    if not hasattr(_lib, "smc_version"):
-        raise RuntimeError("shape_match 动态库过旧: 缺少 smc_* 接口, 请重新构建")
+    if not hasattr(_lib, "smc_version") or not hasattr(_lib, "smc_match_ex"):
+        raise RuntimeError("steger_match 动态库过旧: 缺少 smc_* / smc_*_ex 接口, 请重新构建")
     h, vp, ip = C.c_void_p, C.c_void_p, C.POINTER(C.c_int)
     _lib.smc_create.restype = h
     _lib.smc_create.argtypes = []
@@ -658,26 +261,31 @@ def _smc_bind():
     _lib.smc_match_params_init.argtypes = [C.POINTER(SmcMatchParamsT)]
     _lib.smc_add_template.argtypes = [h, vp, C.c_int, C.c_int, C.c_int, vp, C.c_int, ip,
                                       C.POINTER(SmcTplParamsT), ip]
+    _lib.smc_add_template_ex.argtypes = [h, vp, C.c_int, C.c_int, C.c_int, C.c_int,
+                                         vp, C.c_int, ip, C.POINTER(SmcTplParamsT), ip]
     _lib.smc_remove_template.argtypes = [h, C.c_int]
     _lib.smc_get_template_info.argtypes = [h, C.c_int, C.POINTER(SmcTplInfoT)]
     _lib.smc_get_template_range.argtypes = [h, C.c_int, C.POINTER(C.c_double), C.POINTER(C.c_double)]
     _lib.smc_get_template_points.argtypes = [h, C.c_int, C.POINTER(C.c_double), C.c_int]
     _lib.smc_match.argtypes = [h, vp, C.c_int, C.c_int, C.c_int, vp, C.c_int, ip, C.c_int,
                                C.POINTER(SmcMatchParamsT), C.POINTER(SmcMatchT), C.c_int, ip]
+    _lib.smc_match_ex.argtypes = [h, vp, C.c_int, C.c_int, C.c_int, C.c_int,
+                                  vp, C.c_int, ip, C.c_int,
+                                  C.POINTER(SmcMatchParamsT), C.POINTER(SmcMatchT), C.c_int, ip]
     _lib.smc_last_error.argtypes = [h]
     _lib.smc_last_error.restype = C.c_char_p
     _lib.smc_version.argtypes = [C.c_char_p, C.c_int]
     _lib.smc_version.restype = C.c_int
     buf = C.create_string_buffer(64)
     _lib.smc_version(buf, 64)
-    ver = buf.value.decode("ascii", "replace")          # 形如 "shape_match_c <api>.<core>"
+    ver = buf.value.decode("ascii", "replace")          # 形如 "steger_match_c <api>.<core>"
     try:
         api = int(ver.split()[1].split(".")[0])
     except (IndexError, ValueError):
         api = -1
     if api != SMC_API_VERSION:
         raise RuntimeError(
-            f"shape_match 动态库的 C ABI 版本与 sm_matcher.py 不一致: "
+            f"steger_match 动态库的 C ABI 版本与 sm_matcher.py 不一致: "
             f"DLL='{ver}' (需要 API v{SMC_API_VERSION}); 请重新构建 DLL 或更新 sm_matcher.py")
     _smc_bound = True
 
@@ -816,9 +424,10 @@ class ShapeMatcher:
             e['points'] = np.frombuffer(buf, dtype=np.float64, count=n * 2).reshape(n, 2).copy()
         return e['points']
 
-    def _register(self, class_id, gray, roi, mask, params):
-        """登记模板 (同名替换) 并刷新信息。mask 与 gray 同尺寸, 0 = 排除, 可为 None。"""
-        h, w = gray.shape
+    def _register(self, class_id, image, channels, roi, mask, params):
+        """登记模板 (同名替换) 并刷新信息。image 为 (h,w) 或 (h,w,3) 的连续 uint8 图;
+        mask 与 image 同尺寸, 0 = 排除, 可为 None。"""
+        h, w = image.shape[:2]
         tp = SmcTplParamsT()
         _lib.smc_tpl_params_init(C.byref(tp))
         tp.num_levels = params['num_levels']
@@ -838,9 +447,9 @@ class ShapeMatcher:
         tp.robust_check = 1 if params['robust_check'] else 0
         tp.name = class_id.encode('utf-8')[:63]
         tid = C.c_int(-1)
-        rc = _lib.smc_add_template(self._h, gray.ctypes.data, w, h, w,
-                                   mask.ctypes.data if mask is not None else None, w,
-                                   (C.c_int * 4)(*roi), C.byref(tp), C.byref(tid))
+        rc = _lib.smc_add_template_ex(self._h, image.ctypes.data, w, h, w * channels, channels,
+                                      mask.ctypes.data if mask is not None else None, w,
+                                      (C.c_int * 4)(*roi), C.byref(tp), C.byref(tid))
         if rc != 0:
             raise RuntimeError(f"模板 '{class_id}' 创建失败: {self._last_error()}")
         old = self._classes.pop(class_id, None)      # 同名重训 = 替换 (新模板建成功后才移除旧的)
@@ -851,7 +460,7 @@ class ShapeMatcher:
         self._classes[class_id] = {
             'template_id': tid.value, 'train_params': dict(params),
             'info': None, 'points': None,
-            'image': np.array(gray[_y:_y + _h, _x:_x + _w], copy=True),          # 模板 ROI 图 (落盘用)
+            'image': _as_gray_u8(image[_y:_y + _h, _x:_x + _w]),   # 模板 ROI 灰度图 (落盘用)
             'mask': None if mask is None else np.array(mask[_y:_y + _h, _x:_x + _w], copy=True),
         }
         self._by_id[tid.value] = class_id
@@ -922,8 +531,8 @@ class ShapeMatcher:
             raise ValueError(f"angle_extent 取值非法: {params['angle_extent']} (-1=自动 0=不搜索旋转 >0=范围)")
         if params['use_scale'] and params['scale_min'] > params['scale_max']:
             raise ValueError(f"缩放下限 {params['scale_min']} 大于上限 {params['scale_max']}")
-        gray = _as_gray_u8(train_image)
-        ih, iw = gray.shape
+        image, channels = _as_image_u8(train_image)
+        ih, iw = image.shape[:2]
         x, y, rw, rh = (int(v) for v in roi_rect_tuple)
         x0, y0, x1, y1 = max(0, x), max(0, y), min(iw, x + rw), min(ih, y + rh)
         roi = (x0, y0, x1 - x0, y1 - y0)
@@ -937,7 +546,7 @@ class ShapeMatcher:
             full_mask = np.zeros((ih, iw), np.uint8)
             full_mask[y0:y1, x0:x1] = tpl_mask
 
-        info = self._register(class_id, gray, roi, full_mask, params)
+        info = self._register(class_id, image, channels, roi, full_mask, params)
         result = {
             'class_id': class_id, 'template_id': self._classes[class_id]['template_id'],
             'roi': roi, 'train_params': dict(params), 'info': info,
@@ -1037,7 +646,8 @@ class ShapeMatcher:
         params = dict(manifest["train_params"])
         params.update(override_params or {})
         params = _resolve_params(params, TRAIN_DEFAULTS, "训练参数")
-        self._register(cid, np.ascontiguousarray(crop), (0, 0, crop.shape[1], crop.shape[0]), mask, params)
+        self._register(cid, np.ascontiguousarray(crop), 1, (0, 0, crop.shape[1], crop.shape[0]),
+                       mask, params)
         return cid
 
     def _load_legacy(self, path, class_id=None, override_params=None):
@@ -1069,7 +679,7 @@ class ShapeMatcher:
         params.update(override_params or {})
         params = _resolve_params(params, TRAIN_DEFAULTS, "训练参数")
         cid = class_id or info.get("class_id") or stem
-        self._register(cid, np.ascontiguousarray(crop), (0, 0, crop.shape[1], crop.shape[0]),
+        self._register(cid, np.ascontiguousarray(crop), 1, (0, 0, crop.shape[1], crop.shape[0]),
                        _imread_gray(mask_path) if os.path.exists(mask_path) else None, params)
         return cid
 
@@ -1094,8 +704,8 @@ class ShapeMatcher:
                  'box_points' (模板 ROI 四角在场景中的坐标), 'matched_features' (特征点场景坐标)}
         """
         p = _resolve_params(match_params, MATCH_DEFAULTS, "匹配参数")
-        gray = _as_gray_u8(image)
-        h, w = gray.shape
+        image, channels = _as_image_u8(image)
+        h, w = image.shape[:2]
         if class_ids_to_match:
             ids = [self._classes[c]['template_id'] for c in class_ids_to_match if c in self._classes]
         else:
@@ -1134,9 +744,9 @@ class ShapeMatcher:
         while True:
             out = (SmcMatchT * cap)()
             n = C.c_int(0)
-            rc = _lib.smc_match(self._h, gray.ctypes.data, w, h, w,
-                                dysm.ctypes.data if dysm is not None else None, w,
-                                id_arr, len(ids), C.byref(mp), out, cap, C.byref(n))
+            rc = _lib.smc_match_ex(self._h, image.ctypes.data, w, h, w * channels, channels,
+                                   dysm.ctypes.data if dysm is not None else None, w,
+                                   id_arr, len(ids), C.byref(mp), out, cap, C.byref(n))
             if rc >= 0:
                 break
             if rc != SM_ERR_OVERFLOW or n.value <= cap:

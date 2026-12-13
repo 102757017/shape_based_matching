@@ -5,7 +5,7 @@
  *       masks 语义(非0=参与) -> grasp_points -> estimate_thresholds ->
  *       base_features -> 错误路径
  * 编译: gcc -std=c11 -O2 -Iinclude tools/test_sbm_compat.c \
- *       build/libshape_match.a -o build/test_sbm_compat -lpthread
+ *       build/libsteger_match.a -o build/test_sbm_compat -lpthread
  * ============================================================================ */
 #include "sm/sbm_compat.h"
 

@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""连续梯度形状匹配 (ShapeMatchingCpp) 的模板训练 / 匹配调试界面。
+"""连续梯度形状匹配 (StegerMatching) 的模板训练 / 匹配调试界面。
 
 界面参数与内核语义一一对应, 经 python/sm_matcher.py 的 ShapeMatcher 原生门面 (smc_*) 下发:
   模板训练页 —— 模板参数: 决定"模板长什么样、能匹配哪些位姿", 改动后需重新训练。
@@ -663,7 +663,7 @@ class TemplateMatchingApp(QMainWindow):
 
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("形状匹配 (ShapeMatchingCpp) 模板训练与匹配")
+        self.setWindowTitle("形状匹配 (StegerMatching) 模板训练与匹配")
         self.setStyleSheet(APP_STYLE)
         self.setGeometry(80, 60, 1440, 900)
         self.setMinimumSize(1080, 700)

@@ -15,9 +15,9 @@ We find that shape based matching is the same as linemod. [linemod pdf](Gradient
 halcon match solution guide for how to select matching methods([halcon documentation](https://www.mvtec.com/products/halcon/documentation/#reference_manual)):  
 ![match](./match.png)  
 
-## ShapeMatchingCpp（连续梯度形状匹配）
+## StegerMatching（连续梯度形状匹配）
 
-`src/ShapeMatchingCpp/` 是整套并入的独立实现，构建开关 `USE_SHAPE_MATCHING_CPP` 默认开启。产物 `build/bin/shape_match.dll` 与现有 `shape_based_matching_c.dll` 并存、互不替换；Python 门面为 `python/sm_matcher.py` 与 `python/sm_ui.py`。基准运行 `scripts\bench_shape_matching_cpp.bat`，结果落在 `results/bench/shape_matching_cpp/`。细节见 `src/ShapeMatchingCpp/README.md` 与 `docs/adr/0001-vendor-shape-matching-cpp.md`；模板参数 / 匹配参数的归属、极性与搜索区域见 `docs/adr/0002-shape-matching-cpp-template-params-polarity.md`。
+`src/StegerMatching/` 是整套并入的独立实现，构建开关 `USE_STEGER_MATCHING` 默认开启。产物 `build/bin/steger_match.dll` 与现有 `shape_based_matching_c.dll` 并存、互不替换；Python 门面为 `python/sm_matcher.py` 与 `python/sm_ui.py`。基准运行 `scripts\bench_steger_matching.bat`，结果落在 `results/bench/steger_matching/`。细节见 `src/StegerMatching/README.md` 与 `docs/adr/0001-vendor-steger-matching.md`；模板参数 / 匹配参数的归属、极性与搜索区域见 `docs/adr/0002-steger-matching-template-params-polarity.md`。
 
 ## steps
 

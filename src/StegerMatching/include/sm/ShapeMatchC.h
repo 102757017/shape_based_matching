@@ -198,6 +198,18 @@ int smc_add_template(smc_matcher* m,
                      const SmcTplParams* p,
                      int* out_id);
 
+/* 与 smc_add_template 相同, 但 img 允许 1 通道灰度或 3 通道 BGR。
+ *   channels: 1 = 灰度 (等价于 smc_add_template); 3 = BGR, 内部转灰度。
+ *   img_stride / mask_stride 均以字节计; BGR 时一行至少 w*3 字节。
+ * 灰度转换权重与取整同 SbmCompat.cpp::grayFrom, 与 Python 门面旧口径逐位一致。
+ * channels 取其他值时返回 SM_ERR_INVALID。 */
+int smc_add_template_ex(smc_matcher* m,
+                        const uint8_t* img, int w, int h, int img_stride, int channels,
+                        const uint8_t* mask, int mask_stride,
+                        const int* roi,
+                        const SmcTplParams* p,
+                        int* out_id);
+
 /* 删除模板; 返回 SM_OK / SM_ERR_NOT_FOUND */
 int smc_remove_template(smc_matcher* m, int template_id);
 
@@ -244,6 +256,16 @@ int smc_match(smc_matcher* m,
               const SmcMatchParams* p,
               SmcMatch* out_matches, int max_out, int* out_n);
 
+/* 与 smc_match 相同, 但 img 允许 1 通道灰度或 3 通道 BGR (channels 参数同上)。
+ * 灰度转换在库内部完成, 调用方无需在 Python/托管侧做全图拷贝。
+ * dysm 始终是单通道掩膜, 与 channels 无关。 */
+int smc_match_ex(smc_matcher* m,
+                 const uint8_t* img, int w, int h, int img_stride, int channels,
+                 const uint8_t* dysm, int dysm_stride,
+                 const int* ids, int n_ids,
+                 const SmcMatchParams* p,
+                 SmcMatch* out_matches, int max_out, int* out_n);
+
 /* 对单条结果 (或外部来源的位姿) 做 ICP 精化, icp_refined 用法:
  *   SmcMatch m = ...;   (来自 smc_match 或外部位姿: x,y/ox,oy/angle_deg/scale)
  *   smc_refine_icp(h, tpl_id, img, w, h, stride, &m, &p, &icp_result);
@@ -260,7 +282,7 @@ int smc_refine_icp(smc_matcher* m, int template_id,
 /* 最近一次错误描述 (线程局部); 无错误返回空串 */
 const char* smc_last_error(const smc_matcher* m);
 
-/* 版本串 "shape_match_c <api>.<core>" */
+/* 版本串 "steger_match_c <api>.<core>" */
 int smc_version(char* buf, int buflen);
 
 /* 参数初始化辅助: 填默认值 (0/-1 = 自动) */

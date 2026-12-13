@@ -4,6 +4,11 @@
 
 ## 匹配算法
 
+**StegerMatching**:
+本仓库并入的连续梯度形状匹配实现（`src/StegerMatching/`），产物 `steger_match.dll`，原生 C ABI 为 `smc_*`。
+与仓库主线的量化方向码匹配实现及 `shape_based_matching_c.dll` 是两套独立实现，不可混称。
+_Avoid_: ShapeMatchingCpp、shape_match.dll、与主线 shape_based_matching 混用
+
 **连续梯度形状匹配**:
 以单位梯度方向向量为特征，在图像金字塔上连续搜索平移、角度与缩放的形状匹配路线。
 _Avoid_: 高精度匹配、快速匹配、VisionMaster 匹配
@@ -14,7 +19,7 @@ _Avoid_: line2Dup、LUT 匹配
 
 ## 连续梯度形状匹配的参数
 
-以下术语用于连续梯度形状匹配模块（`src/ShapeMatchingCpp/`）及其 C ABI、Python 门面与界面。
+以下术语用于连续梯度形状匹配模块（`src/StegerMatching/`）及其 C ABI、Python 门面与界面。
 
 **模板参数**:
 创建模板时指定、决定"模板长什么样、能匹配哪些位姿"的参数：金字塔层数、角度 / 缩放范围与步长、极性、特征提取参数。改动后必须重新训练。

@@ -53,7 +53,7 @@ struct Options {
 
 static void printUsage() {
     std::printf(
-        "Usage: shape_match_bench [options]\n"
+        "Usage: steger_match_bench [options]\n"
         "  --template <path>       template BMP (default data/model.bmp)\n"
         "  --roi x,y,w,h           manual template ROI (default: auto)\n"
         "  --test <path>           single test image\n"

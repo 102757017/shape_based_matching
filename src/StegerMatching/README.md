@@ -1,4 +1,4 @@
-# ShapeMatchingCpp — VisionMaster "高精度匹配/快速匹配" 算法复现
+# StegerMatching — VisionMaster "高精度匹配/快速匹配" 算法复现
 
 零第三方依赖的 C++17 项目，完整复现海康威视 VisionMaster (VM) 中**高精度匹配**与
 **快速匹配**工具的核心算法链：基于梯度方向的形状匹配（Shape-Based Matching）。
@@ -88,7 +88,7 @@
 ## 2. 目录结构
 
 ```
-ShapeMatchingCpp/
+StegerMatching/
 ├── CMakeLists.txt            # CMake 构建 (静态库/共享库/CLI/C示例)
 ├── README.md
 ├── include/sm/
@@ -130,7 +130,7 @@ ShapeMatchingCpp/
 
 ```bash
 g++ -std=c++17 -O3 -Iinclude -Ithird_party -DSM_HAVE_STB -pthread \
-    src/*.cpp -o build/shape_match_bench
+    src/*.cpp -o build/steger_match_bench
 ```
 
 依赖：无（BMP 读写、滤波、金字塔、边缘、绘图全部手写）。
@@ -140,11 +140,11 @@ g++ -std=c++17 -O3 -Iinclude -Ithird_party -DSM_HAVE_STB -pthread \
 ## 4. 运行
 
 ```bash
-cd ShapeMatchingCpp
+cd StegerMatching
 g++ -std=c++17 -O3 -Iinclude -Ithird_party -DSM_HAVE_STB -pthread \
-    src/*.cpp -o build/shape_match_bench
-./build/shape_match_bench                # 默认: data/model.bmp + data/test/, 两种模式
-./build/shape_match_bench --help         # 全部参数
+    src/*.cpp -o build/steger_match_bench
+./build/steger_match_bench                # 默认: data/model.bmp + data/test/, 两种模式
+./build/steger_match_bench --help         # 全部参数
 
 # 常用参数
 --mode fast|precise|both   匹配模式 (默认 both)
@@ -335,6 +335,14 @@ C#/Java FFI 等），接口设计对应 shape_based_matching (icp_refined) 项�
 自动标志，前面已有字段的偏移不变。相对 v1 的变更（移除重复的角度/缩放匹配参数、新增极性与
 `smc_get_template_points` 等）见头文件注释。
 
+v3 另以**追加函数**方式支持直接传入彩色图（不升 API 号、既有调用方不受影响）：
+`smc_add_template_ex(..., int channels, ...)` 与 `smc_match_ex(..., int channels, ...)` 在灰度函数
+基础上多一个 `channels` 参数——1 = 灰度（与旧函数等价），3 = BGR（库内一次遍历转灰度，权重与
+取整同 `SbmCompat.cpp::grayFrom`，与 Python 门面旧口径逐位一致）。`img_stride` 以字节计，
+BGR 一行至少 `w*3` 字节；掩膜参数始终是单通道。Python 门面 `python/sm_matcher.py` 的原生
+门面已经改走 `_ex` 接口，省去 Python 侧 float64 全图临时数组与多次扫描（752×480 实测端到端
+约 26.6ms → 14.1ms，结果逐位一致）。
+
 ```c
 smc_matcher* m = smc_create();
 SmcTplParams tp; smc_tpl_params_init(&tp);   /* 全自动参数 (VM 风格): 全角度 / 缩放 0.9~1.1 / 极性相同 */
@@ -379,11 +387,11 @@ cmake -B build -S . && cmake --build build -j
 # 或手动:
 g++ -std=c++17 -O3 -fPIC -shared -Iinclude -Ithird_party -DSM_HAVE_STB -pthread \
     src/ImgProc.cpp src/ImageIO.cpp src/Draw.cpp src/ShapeMatcher.cpp \
-    src/Icp.cpp src/MultiMatcher.cpp src/ShapeMatchC.cpp src/SbmCompat.cpp -o build/libshape_match.so
-gcc -std=c11 -O2 -Iinclude examples/c_demo/main.c build/libshape_match.a \
+    src/Icp.cpp src/MultiMatcher.cpp src/ShapeMatchC.cpp src/SbmCompat.cpp -o build/libsteger_match.so
+gcc -std=c11 -O2 -Iinclude examples/c_demo/main.c build/libsteger_match.a \
     -lstdc++ -lm -lpthread -o build/sm_c_demo
 # sbm_* 对齐层端到端测试 (49 项检查)
-gcc -std=c11 -O2 -Iinclude tools/test_sbm_compat.c build/libshape_match.a \
+gcc -std=c11 -O2 -Iinclude tools/test_sbm_compat.c build/libsteger_match.a \
     -o build/test_sbm_compat -lstdc++ -lm -lpthread
 ./build/test_sbm_compat
 ```
@@ -401,9 +409,9 @@ Python ctypes 示例输出与 C 示例逐位一致。
 `include/sm/sbm_compat.h` + `src/SbmCompat.cpp` 提供与上游
 `shape_based_matching (icp_refined)` 的 `bindings/c_api/matcher_c.h` **同名类型/
 同布局结构体/同签名函数**的子集：原本链接 sbm C ABI 的调用方（C/C++/C# P/Invoke/
-Rust）把头文件换成 `sbm_compat.h`、库换成 `libshape_match.so` 即可编译链接。
-端到端测试见 `tools/test_sbm_compat.c`（49 项检查全过），
-Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` 门面见 6.4）。
+Rust）把头文件换成 `sbm_compat.h`、库换成 `libsteger_match.so` 即可编译链接。
+端到端测试见 `tools/test_sbm_compat.c`（49 项检查全过）。
+`sm_matcher.py` 已不提供 `sbm_*` 的 Python 门面，原生 `smc_*` 门面见 6.4。
 
 **已对齐项**：
 
@@ -432,12 +440,9 @@ Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` �
 
 ### 6.4 Python 门面与界面（仓库根目录 `python/`）
 
-`python/sm_matcher.py` 是同一个 `shape_match.dll` 的两个 ctypes 门面：
-
-| 门面 | C ABI | 用途 |
-|---|---|---|
-| `ShapeMatcher`（原生门面） | `smc_*` | 参数与内核一一对应，不做任何换算；`python/sm_ui.py` 使用 |
-| `Matcher`（旧版接口门面） | `sbm_*` | 沿用上游 `matcher.Matcher` 的调用方式（`train` / `add_template_class` / `match` / `estimate_thresholds` …），契约见 6.3 |
+`python/sm_matcher.py` 是 `steger_match.dll` 的原生 ctypes 门面 `ShapeMatcher`（`smc_*`）：参数与内核
+一一对应，不做任何换算；`python/sm_ui.py` 使用。旧版 `sbm_*` 接口门面已从该文件移除，但 `sbm_*`
+C ABI 本身保留（C# 消费端契约，见 6.3）。
 
 `ShapeMatcher` 的要点：
 
@@ -458,7 +463,7 @@ Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` �
   `masks` 是**搜索区域**（非 0 = 可搜索，只保留 ROI 中心落在区域内的结果），`shield_mask` 是
   **屏蔽区域**（0 = 屏蔽，只降分）。每条结果带 `score / x / y / angle / scale / polarity /
   polarity_agreement / ncc / icp_* / box_points / matched_features`。
-- 首次使用时校验 DLL 的 C ABI 版本（`smc_version` → `shape_match_c <api>.<core>`），与门面
+- 首次使用时校验 DLL 的 C ABI 版本（`smc_version` → `steger_match_c <api>.<core>`），与门面
   不一致直接报错，避免带着错位的结构体继续运行。
 
 `python/sm_ui.py`（PySide6）按内核的参数语义组织界面：「模板训练」页即模板参数（③ 位姿搜索
@@ -469,10 +474,9 @@ Python 门面为 `python/sm_matcher.py` 里的 `Matcher` 类（原生 `smc_*` �
 
 ```bash
 python python/sm_ui.py                       # 依赖 PySide6 numpy opencv-python
-# 契约测试（均在仓库根目录运行，产物落在 results/bench/shape_matching_cpp/）
+# 契约测试（均在仓库根目录运行，产物落在 results/bench/steger_matching/）
 python python/tests/test_sm_native_contract.py   # 原生门面（含"训练 → 落盘 → 加载"逐位一致的回归）
 python python/tests/test_sm_ui_contract.py       # 界面操作流（离屏，含"原图自匹配"回归）
-python python/tests/test_sm_shim_contract.py     # 旧版接口门面
 ```
 
 ## 7. 调参建议

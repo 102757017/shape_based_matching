@@ -92,7 +92,7 @@ scripts\build_target.bat shape_based_matching_c build\vs\x64-Debug
   平移回全图坐标系），并把亚像素 facet 循环 OpenMP 并行化（逐点独立、按索引写入，
   结果与串行逐位一致）。供 ICP 场景 ROI 裁剪（`SBM_ICP_SCENE_ROI`）使用；
   默认参数下行为与上游一致。
-- `src/ShapeMatchingCpp/`（MSVC 兼容与性能）：上游 SIMD 内核用 GCC 专有的
+- `src/StegerMatching/`（MSVC 兼容与性能）：上游 SIMD 内核用 GCC 专有的
   `__x86_64__/__i386__` 检测、`__attribute__((target(...)))` 与 `__builtin_cpu_*`，
   MSVC 下整段 AVX2 内核被 `#if` 剔除、退回标量，导致模板匹配变慢。新增
   `include/sm/x86_compat.h` 统一跨编译器的 x86 检测 / 函数级 ISA 属性 / CPU 能力查询
@@ -101,8 +101,8 @@ scripts\build_target.bat shape_based_matching_c build\vs\x64-Debug
   （共享库因 `WINDOWS_EXPORT_ALL_SYMBOLS` 限制保留 `/GL-`）。GCC/Clang 侧仍走原有
   `-O3 -march=native` 路径；`SM_NO_AVX2=1` 仍可强制标量路径做 A/B 验证。
   另提供 MSVC PGO 三态开关 `-DSM_PGO=TRAIN|USE|OFF`（默认 OFF）与
-  `scripts\train_pgo_shape_matching_cpp.bat` 一键完成插桩构建 → 真实负载训练 →
-  优化构建；两阶段共用 `build/lib/shape_match_bench.pgd`，训练产生的 `.pgc`
+  `scripts\train_pgo_steger_matching.bat` 一键完成插桩构建 → 真实负载训练 →
+  优化构建；两阶段共用 `build/lib/steger_match_bench.pgd`，训练产生的 `.pgc`
   由链接器落在 `build/bin/`。仅在 bench 目标启用（静态库只需 `/GL` 保留 IR，
   共享库因 `/GL-` 无法 PGO）。实测本 workload 收益在噪声级——热点已手写 AVX2，
   留给编译器的可优化分支不多；复杂分支更多的工作负载可再跑训练脚本对比。

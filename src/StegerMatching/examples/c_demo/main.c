@@ -9,7 +9,7 @@
  *   5. 极性设置 (模板参数): 场景亮度整体反转后, "相反"极性的模板仍能找到目标
  *
  * 构建: 见 CMakeLists 的 sm_c_demo 目标, 或
- *   gcc examples/c_demo/main.c -Iinclude -Lbuild -lshape_match -o build/sm_c_demo -lm -lpthread
+ *   gcc examples/c_demo/main.c -Iinclude -Lbuild -lsteger_match -o build/sm_c_demo -lm -lpthread
  * =========================================================================== */
 #ifndef _WIN32
 #define _POSIX_C_SOURCE 199309L

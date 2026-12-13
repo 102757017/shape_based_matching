@@ -102,6 +102,28 @@ static Image8 smcWrapImage(const uint8_t* img, int w, int h, int stride) {
     return out;
 }
 
+// 把 1/3 通道 8 位图包装成内核灰度图。3 通道按 BGR 处理, 权重与取整同
+// SbmCompat.cpp::grayFrom ((R*299+G*587+B*114)/1000 四舍五入), 与 Python 门面
+// 旧口径逐位一致。8 位输入的加权和最大 255000 (< 2^24), float32 精确表示整数,
+// 故整数域 (sum+500)/1000 与 float 版 lround 逐位等价, 且省去 lround 调用。
+// 一次遍历完成转换, 省掉调用方 Python 侧 float64 全图临时数组与多次扫描。
+static Image8 smcWrapImageEx(const uint8_t* img, int w, int h, int stride, int channels) {
+    if (channels == 1) return smcWrapImage(img, w, h, stride);
+    Image8 out(w, h);
+    const int st = stride > 0 ? stride : w * channels;
+    for (int y = 0; y < h; ++y) {
+        const uint8_t* row = img + (size_t)y * st;
+        uint8_t* dst = &out.data[(size_t)y * w];
+        for (int x = 0; x < w; ++x) {
+            const int b = row[x * 3 + 0];
+            const int g = row[x * 3 + 1];
+            const int r = row[x * 3 + 2];
+            dst[x] = (uint8_t)((r * 299 + g * 587 + b * 114 + 500) / 1000);
+        }
+    }
+    return out;
+}
+
 static void smcFillMatch(const ScoredMatch& s, SmcMatch* out) {
     out->template_id = s.tplId;
     out->x = s.m.x;  out->y = s.m.y;
@@ -128,15 +150,19 @@ void smc_destroy(smc_matcher* m) {
 }
 
 // ---------------- 多模板管理 ----------------
-int smc_add_template(smc_matcher* m,
-                     const uint8_t* img, int w, int h, int img_stride,
-                     const uint8_t* mask, int mask_stride,
-                     const int* roi,
-                     const SmcTplParams* p,
-                     int* out_id) {
+int smc_add_template_ex(smc_matcher* m,
+                        const uint8_t* img, int w, int h, int img_stride, int channels,
+                        const uint8_t* mask, int mask_stride,
+                        const int* roi,
+                        const SmcTplParams* p,
+                        int* out_id) {
     SmcState* st = reinterpret_cast<SmcState*>(m);
     if (!st || !img || w < 24 || h < 24) {
         smc_set_err(m, "invalid argument (null image or too small)");
+        return SM_ERR_INVALID;
+    }
+    if (channels != 1 && channels != 3) {
+        smc_set_err(m, "invalid channels (expect 1=gray or 3=BGR)");
         return SM_ERR_INVALID;
     }
     if (p && p->polarity != PolaritySame && p->polarity != PolarityIgnore &&
@@ -144,7 +170,7 @@ int smc_add_template(smc_matcher* m,
         smc_set_err(m, "unsupported polarity (expect 0=same, 1=ignore, 2=opposite)");
         return SM_ERR_UNSUPPORTED;
     }
-    Image8 timg = smcWrapImage(img, w, h, img_stride);
+    Image8 timg = smcWrapImageEx(img, w, h, img_stride, channels);
     Image8 tmask;
     if (mask) {
         if (mask_stride <= 0) mask_stride = w;
@@ -164,6 +190,16 @@ int smc_add_template(smc_matcher* m,
     if (out_id) *out_id = id;
     st->lastErr.clear();
     return SM_OK;
+}
+
+int smc_add_template(smc_matcher* m,
+                     const uint8_t* img, int w, int h, int img_stride,
+                     const uint8_t* mask, int mask_stride,
+                     const int* roi,
+                     const SmcTplParams* p,
+                     int* out_id) {
+    return smc_add_template_ex(m, img, w, h, img_stride, 1,
+                               mask, mask_stride, roi, p, out_id);
 }
 
 int smc_remove_template(smc_matcher* m, int template_id) {
@@ -256,15 +292,19 @@ int smc_get_template_points(const smc_matcher* m, int template_id,
 }
 
 // ---------------- 匹配 ----------------
-int smc_match(smc_matcher* m,
-              const uint8_t* img, int w, int h, int img_stride,
-              const uint8_t* dysm, int dysm_stride,
-              const int* ids, int n_ids,
-              const SmcMatchParams* p,
-              SmcMatch* out_matches, int max_out, int* out_n) {
+int smc_match_ex(smc_matcher* m,
+                 const uint8_t* img, int w, int h, int img_stride, int channels,
+                 const uint8_t* dysm, int dysm_stride,
+                 const int* ids, int n_ids,
+                 const SmcMatchParams* p,
+                 SmcMatch* out_matches, int max_out, int* out_n) {
     SmcState* st = reinterpret_cast<SmcState*>(m);
     if (!st || !img || w < 4 || h < 4 || !out_matches || max_out <= 0) {
         smc_set_err(m, "invalid argument");
+        return SM_ERR_INVALID;
+    }
+    if (channels != 1 && channels != 3) {
+        smc_set_err(m, "invalid channels (expect 1=gray or 3=BGR)");
         return SM_ERR_INVALID;
     }
     // 预检模板子集 (区分 "id 不存在" 与一般匹配失败)
@@ -276,7 +316,7 @@ int smc_match(smc_matcher* m,
             }
         }
     }
-    Image8 simg = smcWrapImage(img, w, h, img_stride);
+    Image8 simg = smcWrapImageEx(img, w, h, img_stride, channels);
     Image8 sdysm;
     if (dysm) {
         if (dysm_stride <= 0) dysm_stride = w;
@@ -295,6 +335,17 @@ int smc_match(smc_matcher* m,
     if (out_n) *out_n = (int)rs.size();
     st->lastErr.clear();
     return (int)rs.size() > max_out ? SM_ERR_OVERFLOW : (int)rs.size();
+}
+
+int smc_match(smc_matcher* m,
+              const uint8_t* img, int w, int h, int img_stride,
+              const uint8_t* dysm, int dysm_stride,
+              const int* ids, int n_ids,
+              const SmcMatchParams* p,
+              SmcMatch* out_matches, int max_out, int* out_n) {
+    return smc_match_ex(m, img, w, h, img_stride, 1,
+                        dysm, dysm_stride, ids, n_ids, p,
+                        out_matches, max_out, out_n);
 }
 
 int smc_refine_icp(smc_matcher* m, int template_id,
@@ -354,7 +405,7 @@ const char* smc_last_error(const smc_matcher* m) {
 
 int smc_version(char* buf, int buflen) {
     if (!buf || buflen <= 0) return SM_ERR_INVALID;
-    const std::string v = "shape_match_c " + std::to_string(SM_C_API_VERSION) +
+    const std::string v = "steger_match_c " + std::to_string(SM_C_API_VERSION) +
                           "." + SM_CORE_VERSION;
     const int n = std::min((int)v.size(), buflen - 1);
     std::memcpy(buf, v.c_str(), (size_t)n);
