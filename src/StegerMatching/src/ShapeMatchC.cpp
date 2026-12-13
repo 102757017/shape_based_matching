@@ -149,6 +149,9 @@ smc_matcher* smc_create(void) {
 
 void smc_destroy(smc_matcher* m) {
     if (m) delete reinterpret_cast<SmcState*>(m);
+    // 回收本调用线程的并行 worker, 避免句柄销毁后 DLL 线程继续存活
+    // (CLR testhost 关闭时会等待这些线程)。空闲兜底见 ParallelPool::kIdleMs。
+    ParallelPool::instance().shutdown();
 }
 
 // ---------------- 多模板管理 ----------------

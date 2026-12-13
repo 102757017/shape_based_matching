@@ -15,6 +15,7 @@
 
 #include "sm/MultiMatcher.h"
 #include "sm/ImageIO.h"
+#include "sm/ImgProc.h"
 
 #include <algorithm>
 #include <array>
@@ -663,7 +664,12 @@ SBM_API void* sbm_create(void) {
     } catch (...) { return nullptr; }
 }
 
-SBM_API void sbm_destroy(void* handle) { delete (SbmHandle*)handle; }
+SBM_API void sbm_destroy(void* handle) {
+    delete (SbmHandle*)handle;
+    // 回收本调用线程的并行 worker, 避免句柄销毁后 DLL 线程继续存活
+    // (CLR testhost 关闭时会等待这些线程)。空闲兜底见 ParallelPool::kIdleMs。
+    ParallelPool::instance().shutdown();
+}
 
 SBM_API void sbm_clear(void* handle) {
     SbmHandle* h = (SbmHandle*)handle;

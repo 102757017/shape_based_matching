@@ -13,6 +13,7 @@
 #include <vector>
 #include <thread>
 #include <algorithm>
+#include <chrono>
 
 namespace sm {
 
@@ -130,19 +131,35 @@ Aff2 makeRigid(double thetaRad, double s, double ox, double oy, double tx, doubl
 // 与"同一句柄不支持并发、不同句柄可并发"的线程约定一致。
 // 实现要点: 用 epoch 版本号区分批次, done_ 在每批开始前清零, 仅 id<nt 的 worker
 // 参与本批并计入 done_; 任务体在锁内按值复制到 std::function, 生命周期覆盖整批。
+// 线程回收: 句柄销毁时调用 shutdown() 主动 join 本池 worker; worker 空闲超过
+// kIdleMs 也会自行退休, 兜底"销毁发生在别的线程/忘了销毁"的场景, 避免 CLR 宿主
+// 关闭时仍有本 DLL 创建的线程存活。
 class ParallelPool {
 public:
     static ParallelPool& instance() {
         static thread_local ParallelPool pool;
         return pool;
     }
-    ~ParallelPool() {
+    ~ParallelPool() { shutdown(); }
+
+    // 回收本线程池的 worker。之后再次 dispatch 会按需重建, 可重复使用。
+    void shutdown() {
+        std::vector<std::thread> toJoin;
         {
             std::lock_guard<std::mutex> lk(mu_);
+            if (workers_.empty()) return;
             stop_ = true;
+            toJoin.swap(workers_);
+            fn_ = nullptr;       // 释放可能捕获调用栈引用的任务体
+            nt_ = 1;
+            done_ = 0;
         }
         cv_start_.notify_all();
-        for (std::thread& th : workers_) if (th.joinable()) th.join();
+        for (std::thread& th : toJoin) if (th.joinable()) th.join();
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            stop_ = false;
+        }
     }
     ParallelPool(const ParallelPool&) = delete;
     ParallelPool& operator=(const ParallelPool&) = delete;
@@ -152,25 +169,31 @@ public:
         std::function<void(int)> body = [&](int t) {
             for (int i = t; i < n; i += nt) f(i, t);
         };
-        ensureWorkers(std::max(0, nt - 1));
         {
             std::lock_guard<std::mutex> lk(mu_);
+            // 建 worker 与本批参数在同一把锁内落定, 避免 worker 在两者之间
+            // 空闲退休导致本批等不到 done_。
+            ensureWorkersLocked(std::max(0, nt - 1));
             fn_ = body;          // 按值复制, worker 持有独立副本
             nt_ = nt;
             done_ = 0;
             ++epoch_;
+            ++active_;
         }
         cv_start_.notify_all();
         body(0);  // 调用线程自身承担 t=0 分片，与旧 parallelFor 行为一致
         std::unique_lock<std::mutex> lk(mu_);
         cv_done_.wait(lk, [&] { return done_ >= nt - 1; });
+        --active_;
     }
 
 private:
     ParallelPool() = default;
 
-    void ensureWorkers(int count) {
-        std::lock_guard<std::mutex> lk(mu_);
+    static constexpr int kIdleMs = 300;
+
+    // 调用时持有 mu_
+    void ensureWorkersLocked(int count) {
         while ((int)workers_.size() < count) {
             const int id = (int)workers_.size() + 1;
             const uint64_t startEpoch = epoch_;  // 新建 worker 从当前批次起算, 不执行旧任务
@@ -180,7 +203,13 @@ private:
     void workerLoop(int id, uint64_t seen) {
         for (;;) {
             std::unique_lock<std::mutex> lk(mu_);
-            cv_start_.wait(lk, [&] { return stop_ || epoch_ != seen; });
+            if (!cv_start_.wait_for(lk, std::chrono::milliseconds(kIdleMs),
+                                    [&] { return stop_ || epoch_ != seen; })) {
+                // 空闲且没有进行中的批次: 自行退休。自线程不能 join, 只能 detach
+                // 后从池里摘除, 下次 dispatch 会重建。
+                if (!stop_ && active_ == 0 && epoch_ == seen) { retireSelfLocked(); return; }
+                continue;
+            }
             if (stop_) return;
             seen = epoch_;
             std::function<void(int)> fn = fn_;  // 锁内复制，避免悬垂
@@ -192,11 +221,23 @@ private:
         }
     }
 
+    // 调用时持有 mu_
+    void retireSelfLocked() {
+        const auto self = std::this_thread::get_id();
+        for (auto it = workers_.begin(); it != workers_.end(); ++it) {
+            if (it->get_id() == self) {
+                it->detach();
+                workers_.erase(it);
+                return;
+            }
+        }
+    }
+
     std::vector<std::thread> workers_;
     std::mutex mu_;
     std::condition_variable cv_start_, cv_done_;
     std::function<void(int)> fn_;
-    int nt_ = 1, done_ = 0;
+    int nt_ = 1, done_ = 0, active_ = 0;
     uint64_t epoch_ = 0;
     bool stop_ = false;
 };
