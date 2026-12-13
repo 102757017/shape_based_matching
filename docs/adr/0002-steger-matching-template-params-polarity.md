@@ -35,7 +35,7 @@ _后续修订（commit 21f25fa）：文末"已知未处理"的边缘 NMS 分桶�
 4. **`smc_*` C ABI 升到 v2**（不兼容）。匹配参数移除 `angle_start` / `angle_extent` / `use_scale` / `scale_min` / `scale_max` / `threads`；模板参数新增 `polarity`，`angle_extent` 改为 `-1` 自动 / `0` 不搜索旋转 / `>0` 自定义；匹配参数新增 `dysm_as_region`，`icp_min_fitness` 的默认值改为与内核一致（0.70）；结果与模板信息新增极性字段；新增 `smc_get_template_points`。
 5. **兼容层不改布局，改映射**。`pyramid_levels` / `angle_step` / `scale_step` 交内核自动推导（记录与回显仍用调用方原值）；`angle_step` / `scale_step` 写入 `info.json` 并在加载时如实恢复。
 6. **两处稳健性修补**。建模时掩膜把粗层特征点吃光（少于 10 个）且层数不小于 3 时裁掉粗层，而不是建模失败；鲁棒性自检在"相反"极性下用反转后的退化图。
-7. **界面走原生门面**。`python/sm_matcher.py` 新增 `ShapeMatcher`：训练即登记（不再二次加载）、落盘为 `*.tpl.json + *.tpl.png`、加载 = 按记录参数确定性重训、可导入旧版 `*.yaml` 模板。`python/sm_ui.py` 两页分别对应模板参数与匹配参数，数值项"自动"即 0，训练后显示内核实际采用的参数。
+7. **界面走原生门面**。`python/StegerMatcher.py` 新增 `ShapeMatcher`：训练即登记（不再二次加载）、落盘为 `*.tpl.json + *.tpl.png`、加载 = 按记录参数确定性重训、可导入旧版 `*.yaml` 模板。`python/StegerUI.py` 两页分别对应模板参数与匹配参数，数值项"自动"即 0，训练后显示内核实际采用的参数。
 
 ## Consequences
 

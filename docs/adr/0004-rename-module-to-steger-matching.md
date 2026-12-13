@@ -21,6 +21,8 @@ status: accepted
   `train_pgo_shape_matching_cpp.bat` → `train_pgo_steger_matching.bat`；
   bench 结果目录 `results/bench/shape_matching_cpp/` → `results/bench/steger_matching/`。
 - ADR 0001 / 0002 文件名同步改名，旧引用全部指向新路径。
+- Python 门面：`python/sm_matcher.py` → `python/StegerMatcher.py`，
+  `python/sm_ui.py` → `python/StegerUI.py`；测试与文档中的 import / 路径同步更新。
 
 ## 明确不改的边界
 
@@ -31,8 +33,8 @@ status: accepted
 - 模板清单的 `"format": "shape_match_cpp.template"`、旧版 yaml 的
   `"format": "shape_match_cpp_sbmc_v1"` 与 info.json 的 `"engine": "shape_match_cpp"`
   是**已落盘数据的格式标识**，保持原值，确保旧模板仍可导入。
-- Python 门面文件名 `python/sm_matcher.py` / `python/sm_ui.py` 与类名 `ShapeMatcher` 保留，
-  避免破坏 UI 与契约测试的 import 路径。
+- Python 门面类名 `ShapeMatcher` 与契约测试文件名保留；门面模块文件名已改为
+  `python/StegerMatcher.py` / `python/StegerUI.py`，UI 与测试的 import 已同步更新。
 
 ## Consequences
 

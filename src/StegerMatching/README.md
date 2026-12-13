@@ -111,7 +111,7 @@ StegerMatching/
 │   ├── ImageIO.cpp
 │   ├── Draw.cpp
 │   └── main.cpp              # 基准测试程序
-├── python/ -> 仓库根目录 python/ (sm_matcher.py / sm_ui.py / tests/, 见 6.4)
+├── python/ -> 仓库根目录 python/ (StegerMatcher.py / StegerUI.py / tests/, 见 6.4)
 ├── examples/
 │   ├── c_demo/main.c         # C ABI 完整示例 (多模板/掩膜/屏蔽区/ICP/NCC)
 │   └── python_demo.py        # Python ctypes 示例
@@ -339,7 +339,7 @@ v3 另以**追加函数**方式支持直接传入彩色图（不升 API 号、�
 `smc_add_template_ex(..., int channels, ...)` 与 `smc_match_ex(..., int channels, ...)` 在灰度函数
 基础上多一个 `channels` 参数——1 = 灰度（与旧函数等价），3 = BGR（库内一次遍历转灰度，权重与
 取整同 `SbmCompat.cpp::grayFrom`，与 Python 门面旧口径逐位一致）。`img_stride` 以字节计，
-BGR 一行至少 `w*3` 字节；掩膜参数始终是单通道。Python 门面 `python/sm_matcher.py` 的原生
+BGR 一行至少 `w*3` 字节；掩膜参数始终是单通道。Python 门面 `python/StegerMatcher.py` 的原生
 门面已经改走 `_ex` 接口，省去 Python 侧 float64 全图临时数组与多次扫描（752×480 实测端到端
 约 26.6ms → 14.1ms，结果逐位一致）。
 
@@ -411,7 +411,7 @@ Python ctypes 示例输出与 C 示例逐位一致。
 同布局结构体/同签名函数**的子集：原本链接 sbm C ABI 的调用方（C/C++/C# P/Invoke/
 Rust）把头文件换成 `sbm_compat.h`、库换成 `libsteger_match.so` 即可编译链接。
 端到端测试见 `tools/test_sbm_compat.c`（49 项检查全过）。
-`sm_matcher.py` 已不提供 `sbm_*` 的 Python 门面，原生 `smc_*` 门面见 6.4。
+`StegerMatcher.py` 已不提供 `sbm_*` 的 Python 门面，原生 `smc_*` 门面见 6.4。
 
 **已对齐项**：
 
@@ -440,8 +440,8 @@ Rust）把头文件换成 `sbm_compat.h`、库换成 `libsteger_match.so` 即可
 
 ### 6.4 Python 门面与界面（仓库根目录 `python/`）
 
-`python/sm_matcher.py` 是 `steger_match.dll` 的原生 ctypes 门面 `ShapeMatcher`（`smc_*`）：参数与内核
-一一对应，不做任何换算；`python/sm_ui.py` 使用。旧版 `sbm_*` 接口门面已从该文件移除，但 `sbm_*`
+`python/StegerMatcher.py` 是 `steger_match.dll` 的原生 ctypes 门面 `ShapeMatcher`（`smc_*`）：参数与内核
+一一对应，不做任何换算；`python/StegerUI.py` 使用。旧版 `sbm_*` 接口门面已从该文件移除，但 `sbm_*`
 C ABI 本身保留（C# 消费端契约，见 6.3）。
 
 `ShapeMatcher` 的要点：
@@ -466,14 +466,14 @@ C ABI 本身保留（C# 消费端契约，见 6.3）。
 - 首次使用时校验 DLL 的 C ABI 版本（`smc_version` → `steger_match_c <api>.<core>`），与门面
   不一致直接报错，避免带着错位的结构体继续运行。
 
-`python/sm_ui.py`（PySide6）按内核的参数语义组织界面：「模板训练」页即模板参数（③ 位姿搜索
+`python/StegerUI.py`（PySide6）按内核的参数语义组织界面：「模板训练」页即模板参数（③ 位姿搜索
 范围、④ 特征与极性，数值项勾选「自动」即 0），训练后显示内核实际采用的自动参数，并在每个
 「自动」控件旁以只读形式回填推导出的实际值（训练成功 / 参数回填 / 模板选中 / 加载模板后刷新，
 勾选状态不被回填改变）；「模板匹配」页即匹配参数（含搜索侧最小对比度，0 = 自动按测试图推导，
 匹配后同步刷新为本次实际采用值），结果表含极性与极性一致率；「匹配 ROI」按搜索区域语义生效。
 
 ```bash
-python python/sm_ui.py                       # 依赖 PySide6 numpy opencv-python
+python python/StegerUI.py                       # 依赖 PySide6 numpy opencv-python
 # 契约测试（均在仓库根目录运行，产物落在 results/bench/steger_matching/）
 python python/tests/test_sm_native_contract.py   # 原生门面（含"训练 → 落盘 → 加载"逐位一致的回归）
 python python/tests/test_sm_ui_contract.py       # 界面操作流（离屏，含"原图自匹配"回归）

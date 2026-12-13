@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""ShapeMatcher 原生门面 (smc_* C ABI v2) 契约测试 —— sm_ui.py 经此门面调用内核。
+"""ShapeMatcher 原生门面 (smc_* C ABI v2) 契约测试 —— StegerUI.py 经此门面调用内核。
 
 用真实数据 (src/StegerMatching/data/model.bmp + data/test/) 验证:
 
@@ -30,9 +30,9 @@ sys.path.insert(0, os.path.join(_TEST_DIR, ".."))
 sys.path.insert(0, os.path.join(_TEST_DIR, "..", ".."))
 
 import cv2  # noqa: E402
-import sm_matcher  # noqa: E402
-from sm_matcher import (MATCH_KEYS, POLARITY_IGNORE, POLARITY_OPPOSITE, POLARITY_SAME,  # noqa: E402
-                        TRAIN_KEYS, ShapeMatcher)
+import StegerMatcher  # noqa: E402
+from StegerMatcher import (MATCH_KEYS, POLARITY_IGNORE, POLARITY_OPPOSITE, POLARITY_SAME,  # noqa: E402
+                           TRAIN_KEYS, ShapeMatcher)
 
 FAILED = []
 
@@ -97,10 +97,10 @@ def main():
 
     # ---------- 2. 结构体布局与 DLL 版本自检 ----------
     print("\n[2] DLL / 结构体布局")
-    buf = sm_matcher.C.create_string_buffer(64)
-    sm_matcher._lib.smc_version(buf, 64)
+    buf = StegerMatcher.C.create_string_buffer(64)
+    StegerMatcher._lib.smc_version(buf, 64)
     ver = buf.value.decode("ascii")
-    check(f"steger_match_c {sm_matcher.SMC_API_VERSION}." in ver, f"版本串 {ver} 与门面 API v{sm_matcher.SMC_API_VERSION} 一致")
+    check(f"steger_match_c {StegerMatcher.SMC_API_VERSION}." in ver, f"版本串 {ver} 与门面 API v{StegerMatcher.SMC_API_VERSION} 一致")
     r = m.train(tpl, roi, "零件A")
     info = r['info']
     print("    info:", {k: (round(v, 4) if isinstance(v, float) else v) for k, v in info.items()})

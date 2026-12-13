@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""sm_ui.py 契约测试 (离屏, 无需显示器) —— 逐个复刻界面上的完整操作流。
+"""StegerUI.py 契约测试 (离屏, 无需显示器) —— 逐个复刻界面上的完整操作流。
 
 背景: 旧界面经 sbm_* 兼容层训练后总是用"重新加载的模板"替换刚训练的模板, 而重载会丢步长,
 导致"训练成功, 但用原图自匹配匹配不到任何对象"。本测试把这条路径固化为回归用例。
@@ -35,7 +35,7 @@ import cv2  # noqa: E402
 try:
     from PySide6.QtCore import QRect  # noqa: E402
     from PySide6.QtWidgets import QApplication  # noqa: E402
-    import sm_ui  # noqa: E402
+    import StegerUI  # noqa: E402
 except ImportError as exc:                              # pragma: no cover
     print(f"SKIP: 需要 PySide6 ({exc})")
     sys.exit(0)
@@ -59,7 +59,7 @@ def main():
     roi = (99, 157, 521, 267)   # 基准 ROI (真值: center≈(396,271) ang≈0.36° scale≈0.962)
 
     app = QApplication.instance() or QApplication(sys.argv)
-    win = sm_ui.TemplateMatchingApp()
+    win = StegerUI.TemplateMatchingApp()
     win.resize(1440, 900)
     win.show()
     app.processEvents()

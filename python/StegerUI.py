@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """连续梯度形状匹配 (StegerMatching) 的模板训练 / 匹配调试界面。
 
-界面参数与内核语义一一对应, 经 python/sm_matcher.py 的 ShapeMatcher 原生门面 (smc_*) 下发:
+界面参数与内核语义一一对应, 经 python/StegerMatcher.py 的 ShapeMatcher 原生门面 (smc_*) 下发:
   模板训练页 —— 模板参数: 决定"模板长什么样、能匹配哪些位姿", 改动后需重新训练。
       位姿搜索范围 (角度范围 / 角度步长 / 缩放范围 / 缩放步长) 与极性 (相同 / 任意 / 相反);
       匹配模式 (高精度 / 快速)、金字塔层数、最小对比度、最短边缘段、特征点数上限、
@@ -39,9 +39,9 @@ from PySide6.QtWidgets import (QAbstractItemView, QApplication, QCheckBox,
                                QToolButton, QVBoxLayout, QWidget)
 
 try:
-    from sm_matcher import POLARITY_NAMES, ShapeMatcher, repair_mojibake, safe_file_name
+    from StegerMatcher import POLARITY_NAMES, ShapeMatcher, repair_mojibake, safe_file_name
 except ImportError:
-    print("错误: 找不到 'sm_matcher.py' 文件。请确保它与 sm_ui.py 在同一目录下。")
+    print("错误: 找不到 'StegerMatcher.py' 文件。请确保它与 StegerUI.py 在同一目录下。")
     sys.exit(1)
 
 

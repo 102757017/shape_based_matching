@@ -2,7 +2,7 @@
 """StegerMatching（连续梯度形状匹配）的 Python ctypes 原生门面。
 
 本模块只保留一个门面: ShapeMatcher —— 本库原生门面 (smc_*, 见 include/sm/ShapeMatchC.h),
-sm_ui.py 使用。参数与内核语义一一对应, 不做任何上游换算:
+StegerUI.py 使用。参数与内核语义一一对应, 不做任何上游换算:
   - 训练参数 (模板属性)  <-> SmcTplParams : 金字塔层数 / 角度范围与步长 / 缩放范围与步长 /
     极性 (相同·任意·相反) / 最小对比度 / 最短边缘段 / 特征点数 / 匹配模式 / 鲁棒自检
   - 匹配参数 (搜索行为)  <-> SmcMatchParams: 最小分数 / 最大匹配数 / 最大重叠率 / ICP / NCC /
@@ -285,8 +285,8 @@ def _smc_bind():
         api = -1
     if api != SMC_API_VERSION:
         raise RuntimeError(
-            f"steger_match 动态库的 C ABI 版本与 sm_matcher.py 不一致: "
-            f"DLL='{ver}' (需要 API v{SMC_API_VERSION}); 请重新构建 DLL 或更新 sm_matcher.py")
+            f"steger_match 动态库的 C ABI 版本与 StegerMatcher.py 不一致: "
+            f"DLL='{ver}' (需要 API v{SMC_API_VERSION}); 请重新构建 DLL 或更新 StegerMatcher.py")
     _smc_bound = True
 
 

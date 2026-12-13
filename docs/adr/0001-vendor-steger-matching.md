@@ -19,4 +19,4 @@ StegerMatching / steger_match.dll；本文件正文已按新名更新，ABI 契�
 
 - `steger_match.dll` 与 `shape_based_matching_c.dll` 都导出 `sbm_*`；二者不互相链接，消费端按 DLL 文件名分别加载。
 - 移植只做可移植性与构建修补（MSVC 文件枚举、计时、`M_PI`、导出宏、bench 链接以及中文 UTF-8 路径读写），算法算术保持不变；源库基准快照保留在 vendored `results/`。
-- Python 门面改名为 `python/sm_matcher.py` 与 `python/sm_ui.py`，不覆盖现有 `matcher.py` / `ui.py`。
+- Python 门面改名为 `python/StegerMatcher.py` 与 `python/StegerUI.py`，不覆盖现有 `matcher.py` / `ui.py`。
