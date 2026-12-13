@@ -26,7 +26,7 @@ status: accepted
 1. **参数归属**：`searchMinContrast` 从 `SmcTplParams` 移到 `SmcMatchParams`（`SmcTplParams` 字段保留但标注废弃，不删除以维持 v2 二进制布局的历史偏移）。`SM_C_API_VERSION` 升到 3；Python `SmcTplInfoT`/`SmcMatchParamsT`、UI 控件位置、ADR-0002 的参数归属表同步修订。训练期区分度分析与鲁棒自检看不到真实搜索图，内部仍用固定回退值 1.5，不暴露给用户。
 2. **匹配期自动推导**：`prepareSearch()` 在 `buildPyramid` 后、建梯度场前，对搜索图第 0 层做 σ=1 平滑梯度幅值统计，取低分位数 P40 乘系数，夹在 `[1.0,4.0]`，作为本次搜索所有模板共享的阈值。手动指定值（`>0`）优先。推导出的实际值写入每帧搜索报告，供 UI/C# 读取。
 3. **自动推导贯穿模板掩膜**：`minContrast` 的 P90、特征不足降档、区分度噪声统计、鲁棒自检退化图都只用模板掩膜内像素；鲁棒自检的真值位置用特征质心 `origin0` 而非 ROI 中心；鲁棒分过低触发的降档重建继续携带原掩膜。
-4. **推导值回填**：`AutoParamReport`/`SmcTplInfo` 追加 `search_min_contrast`（本次实际值）与 `min_contrast_auto`/`min_edge_len_auto` 标志；tpl.json 的 `auto` 段加入搜索侧阈值。`AutoParamEdit` 增加只读"推导值: X"显示位（`set_derived()`），不改 `value()`/`set_value()` 的 `0=auto` 语义。训练成功、点「参数回填」、模板列表选择变化三处都刷新；加载模板按 `train_params` 确定性重训后同样刷新。角度 / 缩放范围走 `smc_get_template_range`，不当作推导值回填。
+4. **推导值回填**：`AutoParamReport`/`SmcTplInfo` 追加 `search_min_contrast`（本次实际值）与 `min_contrast_auto`/`min_edge_len_auto` 标志；tpl.json 的 `auto` 段加入搜索侧阈值。`AutoParamEdit` 的 `set_derived()` 把推导值直接回填到「自动」状态下禁用的数值框（框内只显示数字、不带单位与附加说明；取消勾选后可在推导值上微调），不改 `value()`/`set_value()` 的 `0=auto` 语义。训练成功、点「参数回填」、模板列表选择变化三处都刷新；加载模板按 `train_params` 确定性重训后同样刷新。角度 / 缩放范围走 `smc_get_template_range`，不当作推导值回填。
 5. **ABI 边界**：C# 新工程直接使用 `smc_*` / `steger_match.dll`，`sbm_*` 结构体布局与 `bindings/c_api` 一字不动。
 6. **验收**：两个契约测试全过并补新字段 / 新语义断言；bench 结果行逐项对比，得分可因阈值变化合理漂移，位姿（角度 / 缩放 / 中心）必须一致。
 
